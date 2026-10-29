@@ -28,7 +28,10 @@ bool renderSettingsDiffer(const Settings& a, const Settings& b)
            a.samplesPerFrame != b.samplesPerFrame || a.exposure != b.exposure ||
            a.sunIntensity != b.sunIntensity || a.sunAzimuth != b.sunAzimuth || a.sunElevation != b.sunElevation ||
            a.envIntensity != b.envIntensity || a.fireflyClamp != b.fireflyClamp ||
-           a.fogDensity != b.fogDensity || a.fogAlbedo != b.fogAlbedo || a.fogAnisotropy != b.fogAnisotropy;
+           a.fogDensity != b.fogDensity || a.fogAlbedo != b.fogAlbedo || a.fogAnisotropy != b.fogAnisotropy ||
+           a.giMode != b.giMode || a.probeResolution != b.probeResolution ||
+           a.probeHysteresis != b.probeHysteresis || a.probeIntensity != b.probeIntensity ||
+           a.probeOcclusion != b.probeOcclusion;
 }
 } // namespace
 
@@ -45,6 +48,7 @@ bool Application::init(Platform& platform, const Options& options)
     m_settings.samplesPerFrame = 1;
     m_settings.renderScale = 0.5f;
     m_settings.fireflyClamp = 20.0f;
+    m_settings.probeResolution = 6;
     // 请求 HDR 输出；实际是否可用由交换链格式决定，失败时回退 SDR
     m_settings.hdrOutput = platform.hdrOutputSupported() && platform.setHdrOutput(true);
     // 按屏幕实际 HDR 峰值亮度初始化（未知时保持 1000 nits）
@@ -228,7 +232,7 @@ void Application::destroyFrameResources()
 
 void Application::loadSceneIfNeeded(int sceneIndex)
 {
-    if (sceneIndex < 0 || sceneIndex > 3 || m_sceneLoaded[sceneIndex])
+    if (sceneIndex < 0 || sceneIndex > 4 || m_sceneLoaded[sceneIndex])
     {
         return;
     }
@@ -256,6 +260,12 @@ void Application::loadSceneIfNeeded(int sceneIndex)
     {
         m_scenes[3] = buildSunlitGalleryScene();
         m_sceneLoaded[3] = true;
+        return;
+    }
+    else if (sceneIndex == 4)
+    {
+        m_scenes[4] = buildGiScene();
+        m_sceneLoaded[4] = true;
         return;
     }
 
@@ -314,6 +324,22 @@ void Application::updateScene(int sceneIndex)
         m_settings.neeBounces = 1;
 #endif
     }
+    else if (actualScene == 4)
+    {
+        // 动态 GI 演示：室内为主，低强度天光 + 天花板灯，阳光从开放正面进入
+        m_settings.fogDensity = 0.0f;
+        m_settings.sunAzimuth = 15.0f;
+        m_settings.sunElevation = 22.0f;
+        m_settings.sunIntensity = 3.5f;
+        m_settings.envIntensity = 0.15f;
+        m_settings.fireflyClamp = 50.0f;
+        m_settings.giMode = true;
+        m_settings.animate = true;
+#if defined(__ANDROID__)
+        m_settings.maxBounces = 2;
+        m_settings.neeBounces = 1;
+#endif
+    }
     else
     {
         m_settings.fogDensity = 0.0f;
@@ -333,6 +359,8 @@ void Application::updateScene(int sceneIndex)
 
     m_gpuScene.destroy();
     m_gpuScene.create(m_context, m_resources, scene);
+
+    m_dynamicInstance = scene.dynamicInstance;
 
     updateRenderExtent();
     m_rayTracer.setScene(m_gpuScene, {m_renderWidth, m_renderHeight}, m_swapchain.extent);
@@ -363,6 +391,14 @@ void Application::updateScene(int sceneIndex)
         m_camera.yaw = glm::radians(180.0f);
         m_camera.pitch = glm::radians(5.0f);
     }
+    else if (actualScene == 4)
+    {
+        // 站在开放正面外侧（+z），朝室内俯视彩色墙面与公转发光球体
+        m_camera.target = glm::vec3(0.0f, 1.8f, -0.5f);
+        m_camera.distance = 9.5f;
+        m_camera.yaw = 0.0f;
+        m_camera.pitch = glm::radians(3.0f);
+    }
     m_camera.aspect =
         static_cast<float>(m_swapchain.extent.width) / static_cast<float>(std::max(m_swapchain.extent.height, 1u));
     m_lastCameraPos = m_camera.position();
@@ -373,8 +409,72 @@ void Application::updateScene(int sceneIndex)
            m_camera.target.y, m_camera.target.z, m_camera.distance, m_camera.yaw);
 
     m_activeScene = actualScene;
+    updateProbeGrid();
+    m_giFrameIndex = 0;
+    m_probeResetPending = true;
     m_accumulatedFrames = 0;
     m_resetAccumulation = true;
+}
+
+void Application::updateProbeGrid()
+{
+    if (m_activeScene < 0)
+    {
+        return;
+    }
+
+    const Scene& scene = m_scenes[m_activeScene];
+    const glm::vec3 boundsSize = scene.boundsMax - scene.boundsMin;
+    // 略微内缩，避免探针落在墙体内部
+    const glm::vec3 inset = glm::min(glm::vec3(0.6f), boundsSize * 0.06f);
+    const glm::vec3 lo = scene.boundsMin + inset;
+    const glm::vec3 size = glm::max(scene.boundsMax - inset - lo, glm::vec3(0.01f));
+
+    const float longest = std::max(size.x, std::max(size.y, size.z));
+    const int resolution = std::clamp(m_settings.probeResolution, 3, 16);
+    const float spacing = longest / static_cast<float>(resolution - 1);
+
+    m_probeCounts.x = std::clamp(static_cast<int>(std::floor(size.x / spacing)) + 1, 2, 24);
+    m_probeCounts.y = std::clamp(static_cast<int>(std::floor(size.y / spacing)) + 1, 2, 24);
+    m_probeCounts.z = std::clamp(static_cast<int>(std::floor(size.z / spacing)) + 1, 2, 24);
+    // 网格在可用空间内居中
+    const glm::vec3 span = glm::vec3(m_probeCounts - 1) * spacing;
+    m_probeOrigin = lo + (size - span) * 0.5f;
+    m_probeSpacing = spacing;
+
+    m_rayTracer.setProbeGrid(m_probeCounts);
+}
+
+void Application::updateAnimation(float dtSeconds)
+{
+    if (!m_settings.animate)
+    {
+        return;
+    }
+
+    m_animPhase += dtSeconds;
+
+    if (m_activeScene >= 0 && m_dynamicInstance >= 0)
+    {
+        Scene& scene = m_scenes[m_activeScene];
+        if (m_dynamicInstance < static_cast<int>(scene.instances.size()))
+        {
+            const float t = m_animPhase;
+            const glm::vec3 offset(std::cos(t * 0.9f) * 2.4f, 1.2f + 0.25f * std::sin(t * 1.8f),
+                                   std::sin(t * 0.9f) * 2.4f);
+            glm::mat4 transform = glm::translate(glm::mat4(1.0f), offset);
+            transform = glm::rotate(transform, t * 1.2f, glm::vec3(0.0f, 1.0f, 0.0f));
+            transform = glm::scale(transform, glm::vec3(1.7f));
+            scene.instances[m_dynamicInstance].transform = transform;
+            m_gpuScene.setInstanceTransform(static_cast<uint32_t>(m_dynamicInstance), transform);
+        }
+    }
+
+    // 动态内容每帧变化：非 GI 模式下累积会拖影，需要重置
+    if (!m_settings.giMode)
+    {
+        m_resetAccumulation = true;
+    }
 }
 
 void Application::recreateSwapchain(bool force)
@@ -536,16 +636,30 @@ void Application::updateConstants()
     m_constants.neeBounces = static_cast<uint32_t>(std::clamp(m_settings.neeBounces, 0, m_settings.maxBounces));
     // 画面静止后自动提高每帧样本数，加快收敛（不影响移动时的帧率）
     uint32_t samplesPerFrame = static_cast<uint32_t>(std::max(m_settings.samplesPerFrame, 1));
-    if (m_staticFrames >= 2)
+    if (m_settings.giMode)
+    {
+        // GI 模式不做时域累积，保持单样本实时刷新
+        samplesPerFrame = 1;
+    }
+    else if (m_staticFrames >= 2)
     {
         samplesPerFrame = std::max(samplesPerFrame, 3u);
     }
     m_constants.samplesPerFrame = samplesPerFrame;
     m_constants.lightCount = m_gpuScene.lightCount;
-    m_constants.flags = (m_swapchain.hdr() ? 1u : 0u) | (m_activeScene == 2 ? 2u : 0u);
+    m_constants.flags = (m_swapchain.hdr() ? 1u : 0u) | (m_activeScene == 2 ? 2u : 0u) |
+                        (m_settings.giMode ? 4u : 0u) | (m_probeResetPending ? 8u : 0u) |
+                        (m_settings.giMode && m_settings.animate ? 16u : 0u);
+    m_probeResetPending = false;
     m_constants.fov = m_camera.fovY;
 
-    const float azimuth = glm::radians(m_settings.sunAzimuth);
+    float azimuthDegrees = m_settings.sunAzimuth;
+    if (m_settings.animate)
+    {
+        // 太阳缓慢摆动，直观展示探针 GI 对动态光照的响应
+        azimuthDegrees += 32.0f * std::sin(m_animPhase * 0.45f);
+    }
+    const float azimuth = glm::radians(azimuthDegrees);
     const float elevation = glm::radians(m_settings.sunElevation);
     const glm::vec3 sunDirection(std::cos(elevation) * std::sin(azimuth), std::sin(elevation),
                                  std::cos(elevation) * std::cos(azimuth));
@@ -577,6 +691,17 @@ void Application::updateConstants()
     m_constants.fogAnisotropy = m_settings.fogAnisotropy;
     m_constants.fogDistance = m_fogDistance;
     m_constants.bloomStrength = m_settings.bloomStrength;
+
+    // 动态 GI 探针
+    m_constants.probeOrigin = glm::vec4(m_probeOrigin, m_probeSpacing);
+    m_constants.probeCounts =
+        glm::uvec4(static_cast<uint32_t>(m_probeCounts.x), static_cast<uint32_t>(m_probeCounts.y),
+                   static_cast<uint32_t>(m_probeCounts.z),
+                   static_cast<uint32_t>(m_probeCounts.x * m_probeCounts.y * m_probeCounts.z));
+    m_constants.probeHysteresis = std::clamp(m_settings.probeHysteresis, 0.0f, 0.95f);
+    m_constants.probeIntensity = std::max(m_settings.probeIntensity, 0.0f);
+    m_constants.giFrameIndex = m_giFrameIndex;
+    m_constants.probeOcclusion = m_settings.probeOcclusion ? 1.0f : 0.0f;
 }
 
 bool Application::drawUI()
@@ -594,9 +719,9 @@ bool Application::drawUI()
     ImGui::Begin("Ray Tracer");
 
     static const char* scenes[] = {"Procedural (instanced)", "Sponza (glTF)", "HDR Showcase (sunset fog)",
-                                   "Sunlit Gallery (light shafts)", nullptr};
+                                   "Sunlit Gallery (light shafts)", "Dynamic GI Room (probes)", nullptr};
     int sceneIndex = m_settings.sceneIndex;
-    if (ImGui::Combo("Scene", &sceneIndex, scenes, 4))
+    if (ImGui::Combo("Scene", &sceneIndex, scenes, 5))
     {
         m_settings.sceneIndex = sceneIndex;
         switchScene = true;
@@ -617,6 +742,22 @@ bool Application::drawUI()
                                                      : RayTracer::Backend::RayQueryCompute);
             m_resetAccumulation = true;
         }
+    }
+
+    ImGui::Separator();
+    ImGui::Checkbox("Dynamic GI (probes)", &m_settings.giMode);
+    if (m_settings.giMode)
+    {
+        ImGui::SliderInt("Probe resolution", &m_settings.probeResolution, 3, 16);
+        ImGui::SliderFloat("Probe hysteresis", &m_settings.probeHysteresis, 0.0f, 0.95f, "%.2f");
+        ImGui::SliderFloat("GI intensity", &m_settings.probeIntensity, 0.0f, 2.0f, "%.2f");
+        ImGui::Checkbox("Probe occlusion", &m_settings.probeOcclusion);
+        ImGui::Checkbox("Animate (sun + object)", &m_settings.animate);
+        ImGui::TextDisabled("Probe rays re-trace every frame; no temporal accumulation");
+    }
+    else if (m_scenes[m_activeScene < 0 ? 0 : m_activeScene].dynamicInstance >= 0)
+    {
+        ImGui::Checkbox("Animate (sun + object)", &m_settings.animate);
     }
 
     ImGui::SliderInt("Max bounces", &m_settings.maxBounces, 1, 8);
@@ -697,6 +838,11 @@ bool Application::drawUI()
     ImGui::Text("Render: %ux%u (%.2f)", m_renderWidth, m_renderHeight, m_settings.renderScale);
     ImGui::Text("Output: %ux%u", m_swapchain.extent.width, m_swapchain.extent.height);
     ImGui::Text("Backend: %s", m_rayTracer.backendName());
+    if (m_settings.giMode)
+    {
+        ImGui::Text("GI: %dx%dx%d probes (%u), frame %u", m_probeCounts.x, m_probeCounts.y, m_probeCounts.z,
+                    m_probeCounts.x * m_probeCounts.y * m_probeCounts.z, m_giFrameIndex);
+    }
     ImGui::Text("Instances: %u", m_gpuScene.instanceCount);
     ImGui::Text("Triangles: %u", m_gpuScene.triangleCount);
     ImGui::Text("Lights: %u", m_gpuScene.lightCount);
@@ -721,6 +867,9 @@ bool Application::drawUI()
 
 void Application::recordFrame(VkCommandBuffer cmd, uint32_t imageIndex, bool resetAccumulation)
 {
+    // 动态实例：先 refit TLAS，再更新探针与主射线
+    m_gpuScene.recordTlasUpdate(cmd);
+
     m_rayTracer.render(cmd, m_constants, resetAccumulation, m_swapchain.images[imageIndex],
                        m_swapchain.views[imageIndex],
                        [this](VkCommandBuffer overlayCmd) { m_ui.render(overlayCmd); });
@@ -807,9 +956,23 @@ void Application::tick(Platform& platform, const FrameInput& input)
     {
         updateScene(m_settings.sceneIndex);
     }
-    else if (renderSettingsDiffer(before, m_settings))
+    else
     {
-        m_resetAccumulation = true;
+        if (renderSettingsDiffer(before, m_settings))
+        {
+            m_resetAccumulation = true;
+        }
+        if (before.probeResolution != m_settings.probeResolution && m_activeScene >= 0)
+        {
+            updateProbeGrid();
+            m_giFrameIndex = 0;
+            m_probeResetPending = true;
+        }
+        if (before.giMode != m_settings.giMode)
+        {
+            m_giFrameIndex = 0;
+            m_probeResetPending = true;
+        }
     }
 
     if (std::abs(before.hdrPeakNits - m_settings.hdrPeakNits) > 0.5f)
@@ -840,6 +1003,9 @@ void Application::tick(Platform& platform, const FrameInput& input)
 #endif
 
     vkWaitForFences(m_context.device, 1, &m_frameFence, VK_TRUE, UINT64_MAX);
+
+    // 上一帧已完成，可安全写入实例缓冲并触发 TLAS refit
+    updateAnimation(m_frameMs * 0.001f);
 
     uint32_t imageIndex = 0;
     const VkResult acquire = m_swapchain.acquireNext(m_context, m_imageAvailable, &imageIndex);
@@ -925,6 +1091,10 @@ void Application::tick(Platform& platform, const FrameInput& input)
     }
     ++m_accumulatedFrames;
     ++m_frameCount;
+    if (m_settings.giMode)
+    {
+        ++m_giFrameIndex;
+    }
 
     if (m_frameCount > 0 && (m_frameCount % 120) == 0)
     {

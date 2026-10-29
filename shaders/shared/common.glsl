@@ -82,6 +82,14 @@ struct FrameConstants
     float fogAnisotropy;    // HG 相函数各向异性
     float fogDistance;      // 有效雾深度（场景尺度）
     float bloomStrength;    // bloom 叠加强度
+
+    // 动态漫反射 GI（光照探针）
+    vec4 probeOrigin;       // xyz = 探针网格原点, w = 探针间距
+    uvec4 probeCounts;      // xyz = 每轴探针数, w = 探针总数
+    float probeHysteresis;  // 探针时域混合系数
+    float probeIntensity;   // 间接光强度倍率
+    uint giFrameIndex;      // GI 帧序号
+    float probeOcclusion;   // 深度可见性权重
 };
 
 layout(scalar, set = 0, binding = 1) uniform FrameConstantsBlock

@@ -13,10 +13,12 @@
 - **迭代式弹射**：单 ray payload 内完成多跳（默认 4 跳），避免递归着色器与多 payload 开销
 - **NEE 直接光照**：每跳对解析光源做一次采样，配合 GGX 重要性采样与余弦加权漫反射
 - **材质系统**：metallic-roughness、法线贴图、Fresnel 玻璃、自发光、alpha mask
+- **动态漫反射 GI（DDGI 风格）**：八面体辐照度/深度探针，逐帧 `rayQuery` 更新 + 时域混合 + 深度可见性，实时响应移动太阳与物体；可随时与路径追踪模式对比
+- **动态场景**：TLAS refit 支持移动实例，`Dynamic GI Room` 场景自带公转球体与摆动太阳
 - **阴影射线**：使用 `rayQueryEXT`（`gl_RayFlagsOpaqueEXT`）做可见性测试，避免阴影 miss 着色器笔触
 - **逐帧累积**：RGBA16F 辐射度 + RGBA32F 累积缓冲，compute shader 累加，相机移动时自动重置
 - **降噪处理**：俄罗斯轮盘赌 + firefly clamp，ACES 色调映射 + gamma 校正
-- **双场景**：程序化 ~500 实例波形阵列房间 / Sponza 室内 glTF 场景
+- **五个场景**：程序化 ~500 实例波形阵列房间 / Sponza 室内 glTF 场景 / HDR 展示厅 / 阳光展厅 / 动态 GI 房间
 - **RenderDoc 集成**：内置 In-Application API，可直接在程序内触发 `.rdc` 抓帧
 
 ## 渲染管线
@@ -25,8 +27,9 @@
 
 | 阶段 | 说明 |
 | --- | --- |
-| Ray Tracing | `path_tracer.rgen` 发射主射线，命中后执行迭代弹射与 NEE；`rayQuery` 做阴影测试 |
-| Accumulate | `accumulate.comp` 把当前帧辐射度累加进历史缓冲 |
+| GI Probes（可选） | `ddgi_probe.comp` 逐探针追踪八面体方向射线，更新辐照度/深度图集（仅动态 GI 模式） |
+| Ray Tracing | `path_tracer.rgen` 发射主射线，命中后执行迭代弹射与 NEE；动态 GI 模式下改为直接光 + 探针辐照度 |
+| Accumulate | `accumulate.comp` 把当前帧辐射度累加进历史缓冲；动态 GI 动画模式改为指数时域混合 |
 | Tonemap | `tonemap.frag` 采样累积结果，ACES 映射后输出到交换链 |
 | UI | ImGui 覆盖层在同一个 render pass 内绘制 |
 
@@ -40,6 +43,7 @@
 | 4 / 5 / 6 / 7 | Mesh / Instance / Material / Light SSBO |
 | 8 | 纹理数组（128 层） |
 | 9 / 10 | Radiance (RGBA16F) / Accumulation (RGBA32F) storage image |
+| 15 / 16 | 探针辐照度 / 深度图集 (RGBA16F) |
 
 ## 依赖
 
@@ -115,7 +119,7 @@ build\Release\RayTracingDemo.exe --scene sponza --width 1600 --height 900
 
 | 参数 | 说明 |
 | --- | --- |
-| `--scene <procedural\|sponza>` | 选择场景，默认 `procedural` |
+| `--scene <procedural\|sponza\|showcase\|gallery\|gi>` | 选择场景，默认 `procedural`；`gi` 为动态漫反射 GI 演示 |
 | `--width <n>` / `--height <n>` | 初始窗口尺寸 |
 | `--frames <n>` | 渲染指定帧数后自动退出（配合截图/抓帧使用） |
 | `--screenshot <path>` | 退出前保存当前帧 PNG |
@@ -123,7 +127,7 @@ build\Release\RayTracingDemo.exe --scene sponza --width 1600 --height 900
 
 Windows 调试时设置环境变量 `RTDEMO_COMPUTE=1` 可强制使用 ray query compute 后端，用于对比两种渲染路径。
 
-操作：`左键` 轨道旋转、`右键` 平移、`滚轮` 缩放、`F1` 显示/隐藏 UI。UI 面板可实时调整弹射次数、每帧采样数、渲染缩放、曝光、太阳方位/高度、环境光强度、firefly clamp 等。
+操作：`左键` 轨道旋转、`右键` 平移、`滚轮` 缩放、`F1` 显示/隐藏 UI。UI 面板可实时调整弹射次数、每帧采样数、渲染缩放、曝光、太阳方位/高度、环境光强度、firefly clamp 等。动态 GI 面板可切换路径追踪 / 探针 GI、调整探针分辨率/时域混合/遮蔽强度，并开关太阳与物体动画。
 
 Android 运行：
 

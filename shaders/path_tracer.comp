@@ -39,6 +39,7 @@ bool traceOcclusion(vec3 origin, vec3 direction, float maxDistance)
 }
 
 #include "shared/lighting.glsl"
+#include "shared/gi.glsl"
 
 PathHit tracePrimary(vec3 origin, vec3 direction)
 {
@@ -112,7 +113,8 @@ void main()
         seedRng(gl_GlobalInvocationID, uint(sampleIndex));
 
         const uint globalSample = fc.frameIndex * uint(sampleCount) + uint(sampleIndex);
-        const vec2 jitter = lowDiscrepancyJitter(uvec2(pixel), globalSample);
+        // GI 模式逐帧实时刷新，不做累积：关闭抖动避免闪烁
+        const vec2 jitter = giEnabled() ? vec2(0.5) : lowDiscrepancyJitter(uvec2(pixel), globalSample);
         vec2 ndc = ((vec2(pixel) + jitter) / fc.resolution) * 2.0 - 1.0;
         ndc.y = -ndc.y;
 
@@ -185,6 +187,20 @@ void main()
             {
                 // 通过 fc.neeBounces 控制 NEE 层数；移动端默认仅主命中做 NEE
                 radiance += throughput * explicitLighting(hitPosition, normal, diffuseAlbedo);
+            }
+
+            if (!isGlass && giEnabled())
+            {
+                // 动态漫反射 GI 模式：直接光照 + 探针辐照度，不再做后续弹射
+                const vec3 indirect = giProbeIrradiance(hitPosition, normal);
+                radiance += throughput * diffuseAlbedo * (kInvPi * fc.probeIntensity) * indirect;
+                if (metallic > 0.5)
+                {
+                    // 金属表面用方向辐照度做粗糙反射近似，避免出现纯黑
+                    radiance += throughput * albedo * giProbeDirectional(hitPosition, reflect(direction, normal)) *
+                                fc.probeIntensity;
+                }
+                break;
             }
 
             const bool entering = dot(geometricNormal, direction) < 0.0;

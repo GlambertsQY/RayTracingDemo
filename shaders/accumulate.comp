@@ -24,5 +24,13 @@ void main()
     }
 
     const vec4 previous = imageLoad(gAccumImage, pixel);
-    imageStore(gAccumImage, pixel, vec4(previous.rgb + sampleColor, previous.a + 1.0));
+    if ((fc.flags & 16u) != 0u)
+    {
+        // GI 动态模式：指数时域混合，降噪同时保持较低延迟
+        imageStore(gAccumImage, pixel, vec4(mix(previous.rgb, sampleColor, 0.15), 1.0));
+    }
+    else
+    {
+        imageStore(gAccumImage, pixel, vec4(previous.rgb + sampleColor, previous.a + 1.0));
+    }
 }

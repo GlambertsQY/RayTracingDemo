@@ -28,6 +28,10 @@ int main(int argc, char** argv)
             {
                 options.scene = 3;
             }
+            else if (value == "gi")
+            {
+                options.scene = 4;
+            }
             else
             {
                 options.scene = 0;

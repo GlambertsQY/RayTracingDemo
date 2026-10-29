@@ -70,8 +70,8 @@ void RayTracer::init(Context& context, Resources& resources, VkFormat colorForma
     }
 #endif
 
-    VkDescriptorSetLayoutBinding bindings[15]{};
-    for (uint32_t i = 0; i < 15; ++i)
+    VkDescriptorSetLayoutBinding bindings[17]{};
+    for (uint32_t i = 0; i < 17; ++i)
     {
         bindings[i].binding = i;
         bindings[i].descriptorCount = 1;
@@ -105,9 +105,13 @@ void RayTracer::init(Context& context, Resources& resources, VkFormat colorForma
     bindings[13].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     bindings[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[14].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[15].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[15].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    bindings[16].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[16].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 15;
+    layoutInfo.bindingCount = 17;
     layoutInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(context.device, &layoutInfo, nullptr, &m_setLayout) != VK_SUCCESS)
     {
@@ -132,6 +136,10 @@ void RayTracer::init(Context& context, Resources& resources, VkFormat colorForma
     {
         std::memset(m_hdrStats.mapped, 0, sizeof(float) * 4);
     }
+
+    // 先创建占位探针图集，保证描述符始终有有效视图
+    m_probeGrid = glm::ivec3(0);
+    setProbeGrid(glm::ivec3(1, 1, 1));
 
     createPipelines(colorFormat);
 }
@@ -253,6 +261,9 @@ void RayTracer::createPipelines(VkFormat colorFormat)
         vkDestroyShaderModule(device, module, nullptr);
         RT_LOG("Ray query compute pipeline ready");
     }
+
+    // ------------------------------------------------- 动态 GI 探针更新
+    m_probePipeline = createComputePipeline("ddgi_probe.comp.spv");
 
     // ------------------------------------------------------------- accumulate
     {
@@ -501,6 +512,46 @@ void RayTracer::createSizeImages(VkExtent2D extent)
     m_extent = extent;
 }
 
+void RayTracer::createProbeImages()
+{
+    const VkExtent2D extent{static_cast<uint32_t>(m_probeGrid.x * m_probeGrid.z * 8),
+                            static_cast<uint32_t>(m_probeGrid.y * 8)};
+
+    auto create = [&](Image& image) {
+        image = m_resources->createImage2D(VK_FORMAT_R16G16B16A16_SFLOAT, extent,
+                                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        m_resources->immediate([&](VkCommandBuffer cmd) {
+            transitionImage(cmd, image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const VkClearColorValue zero{};
+            vkCmdClearColorImage(cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        });
+    };
+
+    create(m_probeIrradiance);
+    create(m_probeDepth);
+}
+
+void RayTracer::setProbeGrid(const glm::ivec3& counts)
+{
+    const glm::ivec3 clamped = glm::clamp(counts, glm::ivec3(1), glm::ivec3(24));
+    if (clamped == m_probeGrid && m_probeIrradiance.image != VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    vkDeviceWaitIdle(m_context->device);
+    m_resources->destroyImage(m_probeIrradiance);
+    m_resources->destroyImage(m_probeDepth);
+    m_probeGrid = clamped;
+    createProbeImages();
+
+    if (m_scene)
+    {
+        createDescriptors(*m_scene);
+    }
+}
+
 void RayTracer::createDescriptors(const GpuScene& scene)
 {
     if (m_pool != VK_NULL_HANDLE)
@@ -515,7 +566,7 @@ void RayTracer::createDescriptors(const GpuScene& scene)
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTextureCount + 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6},
     };
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -569,9 +620,11 @@ void RayTracer::createDescriptors(const GpuScene& scene)
     VkDescriptorImageInfo bloomAInfo{VK_NULL_HANDLE, m_bloomA.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo bloomBInfo{VK_NULL_HANDLE, m_bloomB.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorBufferInfo statsInfo{m_hdrStats.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorImageInfo probeIrradianceInfo{VK_NULL_HANDLE, m_probeIrradiance.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo probeDepthInfo{VK_NULL_HANDLE, m_probeDepth.view, VK_IMAGE_LAYOUT_GENERAL};
 
-    VkWriteDescriptorSet writes[15]{};
-    for (uint32_t i = 0; i < 15; ++i)
+    VkWriteDescriptorSet writes[17]{};
+    for (uint32_t i = 0; i < 17; ++i)
     {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = m_set;
@@ -613,7 +666,13 @@ void RayTracer::createDescriptors(const GpuScene& scene)
     writes[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[14].pBufferInfo = &statsInfo;
 
-    vkUpdateDescriptorSets(m_context->device, 15, writes, 0, nullptr);
+    writes[15].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[15].pImageInfo = &probeIrradianceInfo;
+
+    writes[16].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[16].pImageInfo = &probeDepthInfo;
+
+    vkUpdateDescriptorSets(m_context->device, 17, writes, 0, nullptr);
     m_sceneBound = true;
 }
 
@@ -627,6 +686,7 @@ void RayTracer::setScene(const GpuScene& scene, VkExtent2D renderExtent, VkExten
         createSizeImages(renderExtent);
     }
     m_outputExtent = outputExtent;
+    m_scene = &scene;
     createDescriptors(scene);
 }
 
@@ -680,6 +740,36 @@ void RayTracer::render(VkCommandBuffer cmd, const FrameConstants& constants, boo
 
     const bool useRayTracing = m_backend == Backend::RayTracingPipeline && backendAvailable(Backend::RayTracingPipeline);
     const bool useRayQuery = !useRayTracing && backendAvailable(Backend::RayQueryCompute);
+
+    // ------------------------------------------- 动态 GI：探针辐照度更新
+    const bool giMode = (constants.flags & 4u) != 0u;
+    if (giMode && m_probePipeline != VK_NULL_HANDLE && constants.probeCounts.w > 0)
+    {
+        if ((constants.flags & 8u) != 0u)
+        {
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const VkClearColorValue zero{};
+            vkCmdClearColorImage(cmd, m_probeIrradiance.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            vkCmdClearColorImage(cmd, m_probeDepth.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+
+            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                 &barrier, 0, nullptr, 0, nullptr);
+        }
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_probePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, 1, &m_set, 0, nullptr);
+        vkCmdDispatch(cmd, constants.probeCounts.w, 1, 1);
+
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &barrier, 0, nullptr, 0, nullptr);
+    }
 
     if (useRayTracing)
     {
@@ -826,6 +916,11 @@ void RayTracer::shutdown()
         vkDestroyPipeline(device, m_rayQueryPipeline, nullptr);
         m_rayQueryPipeline = VK_NULL_HANDLE;
     }
+    if (m_probePipeline != VK_NULL_HANDLE)
+    {
+        vkDestroyPipeline(device, m_probePipeline, nullptr);
+        m_probePipeline = VK_NULL_HANDLE;
+    }
     if (m_accumulatePipeline != VK_NULL_HANDLE)
     {
         vkDestroyPipeline(device, m_accumulatePipeline, nullptr);
@@ -869,7 +964,10 @@ void RayTracer::shutdown()
     m_resources->destroyImage(m_accum);
     m_resources->destroyImage(m_bloomA);
     m_resources->destroyImage(m_bloomB);
+    m_resources->destroyImage(m_probeIrradiance);
+    m_resources->destroyImage(m_probeDepth);
 
     m_context = nullptr;
     m_resources = nullptr;
+    m_scene = nullptr;
 }

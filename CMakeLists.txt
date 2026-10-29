@@ -60,6 +60,7 @@ set(SHADER_COMMON
   ${SHADER_SRC_DIR}/shared/hdr.glsl
   ${SHADER_SRC_DIR}/shared/volumetric.glsl
   ${SHADER_SRC_DIR}/shared/lighting.glsl
+  ${SHADER_SRC_DIR}/shared/gi.glsl
 )
 
 set(SHADER_FILES
@@ -78,6 +79,7 @@ set(SHADER_FILES
   tonemap.frag
   imgui_hdr.frag
   path_tracer.comp
+  ddgi_probe.comp
 )
 
 set(SHADER_SPV "")

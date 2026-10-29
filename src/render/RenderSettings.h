@@ -33,6 +33,14 @@ struct FrameConstants
     float     fogAnisotropy;       // HG 相函数各向异性
     float     fogDistance;         // 有效雾深度（场景尺度）
     float     bloomStrength;       // bloom 叠加强度
+
+    // ---- 动态漫反射 GI（光照探针）
+    glm::vec4 probeOrigin;         // xyz = 探针网格原点, w = 探针间距
+    glm::uvec4 probeCounts;        // xyz = 每轴探针数, w = 探针总数
+    float     probeHysteresis;     // 探针时域混合系数（越大越平滑、响应越慢）
+    float     probeIntensity;      // 间接光强度倍率
+    uint32_t  giFrameIndex;        // GI 帧序号（探针时域更新/抖动使用）
+    float     probeOcclusion;      // 深度可见性权重（0 = 关闭）
 };
 
 static_assert(offsetof(FrameConstants, outputResolution) == 144, "FrameConstants layout mismatch");
@@ -44,6 +52,12 @@ static_assert(offsetof(FrameConstants, fogAlbedo) == 168, "FrameConstants layout
 static_assert(offsetof(FrameConstants, fogAnisotropy) == 172, "FrameConstants layout mismatch");
 static_assert(offsetof(FrameConstants, fogDistance) == 176, "FrameConstants layout mismatch");
 static_assert(offsetof(FrameConstants, bloomStrength) == 180, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, probeOrigin) == 184, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, probeCounts) == 200, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, probeHysteresis) == 216, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, probeIntensity) == 220, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, giFrameIndex) == 224, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, probeOcclusion) == 228, "FrameConstants layout mismatch");
 
 struct GpuMaterial
 {
@@ -105,4 +119,12 @@ struct Settings
     bool  hdrOutput      = false;
     float hdrPeakNits    = 1000.0f;
     bool  showUI         = true;
+
+    // ---- 动态漫反射 GI
+    bool  giMode          = false;   // true = 直接光照 + 探针 GI（无路径弹射）
+    int   probeResolution = 8;       // 最长轴上的探针数量
+    float probeHysteresis = 0.88f;   // 探针时域混合
+    float probeIntensity  = 1.0f;    // 间接光强度
+    bool  probeOcclusion  = true;    // 深度可见性测试，抑制漏光
+    bool  animate         = false;   // 动画太阳 / 移动物体
 };

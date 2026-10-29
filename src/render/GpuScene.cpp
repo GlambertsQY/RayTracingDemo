@@ -198,6 +198,7 @@ void GpuScene::create(Context& context, Resources& resources, const Scene& scene
 
     std::vector<VkAccelerationStructureInstanceKHR> asInstances;
     asInstances.reserve(scene.instances.size());
+    m_instanceToTlas.assign(scene.instances.size(), -1);
     for (size_t i = 0; i < scene.instances.size(); ++i)
     {
         const Instance& inst = scene.instances[i];
@@ -218,13 +219,54 @@ void GpuScene::create(Context& context, Resources& resources, const Scene& scene
         asInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         asInstance.accelerationStructureReference =
             vkGetAccelerationStructureDeviceAddressKHR(context.device, &addressInfo);
+        m_instanceToTlas[i] = static_cast<int32_t>(asInstances.size());
         asInstances.push_back(asInstance);
     }
 
-    tlas.buildTLAS(context, resources, asInstances);
+    // 实例缓冲常驻并保持设备地址不变，供逐帧 TLAS refit 使用
+    m_tlasInstanceBuffer = resources.createBuffer(
+        std::max<VkDeviceSize>(1, asInstances.size() * sizeof(VkAccelerationStructureInstanceKHR)),
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        VMA_MEMORY_USAGE_CPU_ONLY, true);
+    if (!asInstances.empty())
+    {
+        std::memcpy(m_tlasInstanceBuffer.mapped, asInstances.data(),
+                    asInstances.size() * sizeof(VkAccelerationStructureInstanceKHR));
+    }
+    m_tlasDirty = false;
+
+    tlas.buildTLAS(context, resources, m_tlasInstanceBuffer.address, static_cast<uint32_t>(asInstances.size()), true);
 
     RT_LOG("GpuScene: %zu meshes, %u instances, %u triangles, %zu textures, %u lights", scene.meshes.size(),
            instanceCount, triangleCount, textures.size(), lightCount);
+}
+
+void GpuScene::setInstanceTransform(uint32_t instanceIndex, const glm::mat4& transform)
+{
+    if (instanceIndex >= m_instanceToTlas.size())
+    {
+        return;
+    }
+    const int32_t tlasIndex = m_instanceToTlas[instanceIndex];
+    if (tlasIndex < 0 || m_tlasInstanceBuffer.mapped == nullptr)
+    {
+        return;
+    }
+
+    auto* instances = static_cast<VkAccelerationStructureInstanceKHR*>(m_tlasInstanceBuffer.mapped);
+    instances[tlasIndex].transform = toTransformMatrix(transform);
+    m_tlasDirty = true;
+}
+
+void GpuScene::recordTlasUpdate(VkCommandBuffer cmd)
+{
+    if (!m_tlasDirty)
+    {
+        return;
+    }
+    tlas.updateTLAS(cmd);
+    m_tlasDirty = false;
 }
 
 void GpuScene::destroy()
@@ -247,6 +289,9 @@ void GpuScene::destroy()
     m_resources->destroyBuffer(instanceBuffer);
     m_resources->destroyBuffer(materialBuffer);
     m_resources->destroyBuffer(lightBuffer);
+    m_resources->destroyBuffer(m_tlasInstanceBuffer);
+    m_instanceToTlas.clear();
+    m_tlasDirty = false;
 
     for (auto& texture : textures)
     {

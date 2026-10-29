@@ -1,0 +1,185 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_scalar_block_layout : require
+
+#include "shared/common.glsl"
+#include "shared/brdf.glsl"
+#include "shared/volumetric.glsl"
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT gTlas;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// 阴影射线：命中任意不透明表面即视为遮挡
+bool traceOcclusion(vec3 origin, vec3 direction, float maxDistance)
+{
+    if (!isFiniteVec(origin) || !isFiniteVec(direction) || !(maxDistance > 0.0))
+    {
+        return false;
+    }
+
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, gTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0xFF, origin,
+                          0.005, direction, maxDistance);
+    while (rayQueryProceedEXT(query))
+    {
+    }
+    return rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+#include "shared/lighting.glsl"
+#include "shared/gi.glsl"
+
+// 一个 workgroup = 一个探针；64 个线程各负责一个八面体纹素
+shared vec3 sRadiance[kProbeRayCount];
+shared vec3 sDirection[kProbeRayCount];
+shared float sDistance[kProbeRayCount];
+shared float sBackface[kProbeRayCount];
+
+void main()
+{
+    const uint probeIndex = gl_WorkGroupID.x;
+    if (probeIndex >= fc.probeCounts.w || (fc.flags & 4u) == 0u)
+    {
+        return;
+    }
+
+    const ivec3 counts = ivec3(fc.probeCounts.xyz);
+    const int px = int(probeIndex) % counts.x;
+    const int pz = (int(probeIndex) / counts.x) % counts.z;
+    const int py = int(probeIndex) / (counts.x * counts.z);
+    const vec3 probePos = fc.probeOrigin.xyz + vec3(px, py, pz) * fc.probeOrigin.w;
+
+    const uint localIndex = gl_LocalInvocationIndex;
+
+    // 每个线程负责一个纹素：在纹素内抖动采样多次
+    for (int sampleIndex = 0; sampleIndex < kProbeRaysPerTexel; ++sampleIndex)
+    {
+        const uint rayIndex = uint(sampleIndex) * uint(kProbeTexelCount) + localIndex;
+        gSeed = pcgHash(probeIndex * 9781u + rayIndex * 6271u + fc.giFrameIndex * 26699u + 7u);
+        rand();
+
+        const vec2 texelUv =
+            (vec2(gl_LocalInvocationID.xy) + vec2(rand(), rand())) * (2.0 / float(kProbeTexels)) - 1.0;
+        const vec3 direction = octDecode(texelUv);
+
+        float distance = 1e4;
+        vec3 radiance = vec3(0.0);
+        bool backface = false;
+
+        rayQueryEXT query;
+        rayQueryInitializeEXT(query, gTlas, gl_RayFlagsOpaqueEXT, 0xFF, probePos, 0.02, direction, 1e30);
+        while (rayQueryProceedEXT(query))
+        {
+        }
+
+        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+        {
+            distance = rayQueryGetIntersectionTEXT(query, true);
+            const uint instance = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
+            const uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+            const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
+
+            vec3 p0;
+            vec3 p1;
+            vec3 p2;
+            vec3 n0;
+            vec3 n1;
+            vec3 n2;
+            vec2 uv0;
+            vec2 uv1;
+            vec2 uv2;
+            fetchTriangle(instance, primitive, p0, p1, p2, n0, n1, n2, uv0, uv1, uv2);
+
+            const mat4x3 objectToWorld = rayQueryGetIntersectionObjectToWorldEXT(query, true);
+            const float w0 = 1.0 - bary.x - bary.y;
+            vec3 normal = objectToWorldNormal(objectToWorld, n0) * w0 +
+                          objectToWorldNormal(objectToWorld, n1) * bary.x +
+                          objectToWorldNormal(objectToWorld, n2) * bary.y;
+            if (!isFiniteVec(normal) || dot(normal, normal) < 1e-10)
+            {
+                normal = -direction;
+            }
+            normal = normalize(normal);
+            backface = dot(normal, direction) > 0.0;
+            if (backface)
+            {
+                normal = -normal;
+            }
+
+            const vec3 hitPosition = probePos + direction * distance;
+            const vec2 hitUv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
+            const GpuMaterial material = getMaterial(instance);
+
+            vec4 base = material.baseColor;
+            if (material.baseColorTex >= 0)
+            {
+                base *= sampleTexture(material.baseColorTex, hitUv);
+            }
+
+            vec2 metallicRoughness = vec2(1.0);
+            if (material.mrTex >= 0)
+            {
+                metallicRoughness = sampleTexture(material.mrTex, hitUv).gb;
+            }
+            const float metallic = clamp(material.metallic * metallicRoughness.y, 0.0, 1.0);
+            const vec3 diffuseAlbedo = base.rgb * (1.0 - metallic);
+
+            // 单次弹射：探针记录命中点的直接光照与自发光
+            radiance = material.emissive.rgb + explicitLighting(hitPosition, normal, diffuseAlbedo);
+        }
+        else
+        {
+            radiance = skyRadiance(direction);
+        }
+
+        // firefly 抑制：按亮度裁剪并保持色度
+        const float luminance = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
+        const float clampLuminance = max(fc.fireflyClamp, 0.1);
+        if (luminance > clampLuminance)
+        {
+            radiance *= clampLuminance / luminance;
+        }
+
+        sRadiance[rayIndex] = radiance;
+        sDirection[rayIndex] = direction;
+        sDistance[rayIndex] = distance;
+        sBackface[rayIndex] = backface ? 1.0 : 0.0;
+    }
+    barrier();
+
+    // 以纹素中心方向为轴做余弦瓣积分，得到该方向的辐照度
+    const vec3 texelDir = octDecode((vec2(gl_LocalInvocationID.xy) + 0.5) * (2.0 / float(kProbeTexels)) - 1.0);
+    vec3 irradiance = vec3(0.0);
+    float depthAccum = 0.0;
+    float depthWeightSum = 0.0;
+    float backfaceCount = 0.0;
+    for (int i = 0; i < kProbeRayCount; ++i)
+    {
+        backfaceCount += sBackface[i];
+
+        const float cosTheta = max(dot(texelDir, sDirection[i]), 0.0);
+        irradiance += sRadiance[i] * cosTheta;
+
+        float depthWeight = cosTheta;
+        depthWeight *= depthWeight;
+        depthWeight *= depthWeight;
+        depthWeight *= depthWeight;
+        depthAccum += sDistance[i] * depthWeight;
+        depthWeightSum += depthWeight;
+    }
+    irradiance *= 4.0 * kPi / float(kProbeRayCount);
+
+    const ivec2 atlasTexel = probeAtlasOrigin(probeIndex) + ivec2(gl_LocalInvocationID.xy);
+    const float alpha = fc.giFrameIndex == 0u ? 1.0 : clamp(1.0 - fc.probeHysteresis, 0.02, 1.0);
+
+    const vec3 previousIrradiance = imageLoad(gProbeIrradiance, atlasTexel).rgb;
+    imageStore(gProbeIrradiance, atlasTexel, vec4(mix(previousIrradiance, irradiance, alpha), 1.0));
+
+    const float targetDepth = depthWeightSum > 1e-4 ? depthAccum / depthWeightSum : 1e4;
+    const float previousDepth = imageLoad(gProbeDepth, atlasTexel).x;
+    // 过半射线命中背面说明探针被几何体包围，标记为无效，着色时跳过
+    const float validity = backfaceCount < float(kProbeRayCount) * 0.5 ? 1.0 : 0.0;
+    imageStore(gProbeDepth, atlasTexel, vec4(mix(previousDepth, targetDepth, alpha), 0.0, 0.0, validity));
+}

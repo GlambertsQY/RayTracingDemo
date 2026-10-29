@@ -720,3 +720,100 @@ Scene buildSunlitGalleryScene()
     scene.computeBounds();
     return scene;
 }
+
+// 动态漫反射 GI 演示场景：彩色 Cornell 风格房间 + 可移动球体，用于展示探针 GI 的实时响应
+Scene buildGiScene()
+{
+    Scene scene;
+
+    auto addMaterial = [&](const glm::vec3& color, float roughness, float metallic = 0.0f) {
+        const int index = static_cast<int>(scene.materials.size());
+        scene.materials.push_back(makeMaterial(color, roughness, metallic));
+        return index;
+    };
+    auto addEmissiveMaterial = [&](const glm::vec3& emission) {
+        Material material = makeMaterial({0.0f, 0.0f, 0.0f}, 1.0f);
+        material.emissive = emission;
+        const int index = static_cast<int>(scene.materials.size());
+        scene.materials.push_back(material);
+        return index;
+    };
+
+    const int matFloor = addMaterial({0.66f, 0.65f, 0.62f}, 0.70f);
+    const int matCeiling = addMaterial({0.82f, 0.82f, 0.80f}, 0.85f);
+    const int matBack = addMaterial({0.80f, 0.78f, 0.74f}, 0.75f);
+    const int matRed = addMaterial({0.72f, 0.09f, 0.07f}, 0.55f);
+    const int matGreen = addMaterial({0.09f, 0.55f, 0.16f}, 0.55f);
+    const int matWhite = addMaterial({0.90f, 0.90f, 0.88f}, 0.35f);
+    const int matPanel = addEmissiveMaterial({2.6f, 2.5f, 2.4f});
+
+    // 移动球体自身发光：它的光只通过探针 GI 传播，便于观察动态颜色渗透
+    Material orbMaterial = makeMaterial({0.95f, 0.45f, 0.12f}, 0.40f);
+    orbMaterial.emissive = glm::vec3(2.8f, 0.9f, 0.2f);
+    const int matOrb = static_cast<int>(scene.materials.size());
+    scene.materials.push_back(orbMaterial);
+
+    // --- 网格
+    const int boxMesh = static_cast<int>(scene.meshes.size());
+    scene.meshes.push_back(makeBox());
+    const int sphereMesh = static_cast<int>(scene.meshes.size());
+    scene.meshes.push_back(makeSphere(48, 24));
+    for (auto& mesh : scene.meshes)
+    {
+        finalizeTangents(mesh);
+    }
+
+    auto addInstance = [&](const glm::mat4& transform, int meshIndex, int materialIndex) {
+        Instance inst;
+        inst.transform = transform;
+        inst.mesh = meshIndex;
+        inst.material = materialIndex;
+        scene.instances.push_back(inst);
+        return static_cast<int>(scene.instances.size()) - 1;
+    };
+
+    // --- 简单测试房间 10 x 4.5 x 10，正面（+z）开放
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0, -0.05f, 0)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(10.0f, 0.1f, 10.0f)),
+                boxMesh, matFloor);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0, 4.55f, 0)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(10.0f, 0.1f, 10.0f)),
+                boxMesh, matCeiling);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0, 2.25f, -5.05f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(10.0f, 4.5f, 0.1f)),
+                boxMesh, matBack);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-5.05f, 2.25f, 0)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(0.1f, 4.5f, 10.0f)),
+                boxMesh, matRed);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(5.05f, 2.25f, 0)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(0.1f, 4.5f, 10.0f)),
+                boxMesh, matGreen);
+
+    // --- 天花板灯板
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0, 4.44f, 0)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(3.0f, 0.06f, 3.0f)),
+                boxMesh, matPanel);
+
+    // --- 一个静态白盒：观察遮挡产生的 GI 阴影与颜色渗透
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-4.1f, 0.55f, 0.8f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(1.1f, 1.1f, 1.1f)),
+                boxMesh, matWhite);
+
+    // --- 绕中心公转的发光球体：默认位于轨道起点，之后由应用每帧更新
+    const int dynamicInstance = addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(2.4f, 1.2f, 0.0f)) *
+                                                glm::scale(glm::mat4(1.0f), glm::vec3(1.7f)),
+                                            sphereMesh, matOrb);
+    scene.dynamicInstance = dynamicInstance;
+
+    // --- 解析光源：天花板矩形灯
+    Light ceilingLight;
+    ceilingLight.type = 0;
+    ceilingLight.position = glm::vec3(0.0f, 4.38f, 0.0f);
+    ceilingLight.emission = glm::vec3(2.2f, 2.1f, 1.95f);
+    ceilingLight.u = glm::vec3(1.5f, 0.0f, 0.0f);
+    ceilingLight.v = glm::vec3(0.0f, 0.0f, 1.5f);
+    scene.lights.push_back(ceilingLight);
+
+    scene.computeBounds();
+    return scene;
+}

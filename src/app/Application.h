@@ -27,7 +27,7 @@ struct Options
 {
     int width = 1600;
     int height = 900;
-    int scene = 0;              // 0 = 程序化, 1 = Sponza
+    int scene = 0;              // 0 = 程序化, 1 = Sponza, 2 = 展示厅, 3 = 阳光展厅, 4 = 动态 GI
     int frames = -1;            // 渲染 N 帧后退出（用于验证）
     std::string screenshot;     // 非空时保存 PNG
     bool renderDocCapture = false;
@@ -52,6 +52,8 @@ private:
     void resume();
     void updateRenderExtent();
     void updateScene(int sceneIndex);
+    void updateProbeGrid();
+    void updateAnimation(float dtSeconds);
     void loadSceneIfNeeded(int sceneIndex);
     bool drawUI();
     void updateConstants();
@@ -60,10 +62,19 @@ private:
 
     Options m_options;
     Settings m_settings;
-    Scene m_scenes[4];
-    bool m_sceneLoaded[4]{false, false, false, false};
+    Scene m_scenes[5];
+    bool m_sceneLoaded[5]{false, false, false, false, false};
     int m_activeScene = -1;
     float m_fogDistance = 100.0f;
+
+    // 动态 GI 探针网格
+    glm::ivec3 m_probeCounts{1, 1, 1};
+    glm::vec3 m_probeOrigin{0.0f};
+    float m_probeSpacing = 1.0f;
+    uint32_t m_giFrameIndex = 0;
+    bool m_probeResetPending = false;
+    int m_dynamicInstance = -1;
+    float m_animPhase = 0.0f;
 
     Platform* m_platform = nullptr;
     Context m_context;

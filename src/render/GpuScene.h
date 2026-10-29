@@ -16,6 +16,10 @@ public:
     void create(Context& context, Resources& resources, const Scene& scene);
     void destroy();
 
+    // 动态实例：更新单个实例的世界变换，下一帧记录 TLAS refit
+    void setInstanceTransform(uint32_t instanceIndex, const glm::mat4& transform);
+    void recordTlasUpdate(VkCommandBuffer cmd);
+
     Buffer vertexBuffer;
     Buffer indexBuffer;
     Buffer meshBuffer;
@@ -37,4 +41,8 @@ public:
 private:
     Context* m_context = nullptr;
     Resources* m_resources = nullptr;
+
+    Buffer m_tlasInstanceBuffer;
+    std::vector<int32_t> m_instanceToTlas;   // 场景实例下标 -> TLAS 实例下标（-1 = 无效）
+    bool m_tlasDirty = false;
 };

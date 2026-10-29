@@ -24,6 +24,8 @@ public:
 
     void setScene(const GpuScene& scene, VkExtent2D renderExtent, VkExtent2D outputExtent);
     void setColorFormat(VkFormat colorFormat);
+    // 设置探针网格分辨率（会重建探针图集并清空；需在 setScene 之前或之后调用均可）
+    void setProbeGrid(const glm::ivec3& counts);
     void render(VkCommandBuffer cmd, const FrameConstants& constants, bool resetAccumulation,
                 VkImage colorImage, VkImageView colorView,
                 const std::function<void(VkCommandBuffer)>& overlay = nullptr);
@@ -43,6 +45,7 @@ public:
 private:
     void createDescriptors(const GpuScene& scene);
     void createSizeImages(VkExtent2D extent);
+    void createProbeImages();
     void createPipelines(VkFormat colorFormat);
     void createTonemapPipeline(VkFormat colorFormat);
     void createBloomPipelines();
@@ -61,6 +64,7 @@ private:
 
     VkPipeline m_rtPipeline = VK_NULL_HANDLE;
     VkPipeline m_rayQueryPipeline = VK_NULL_HANDLE;
+    VkPipeline m_probePipeline = VK_NULL_HANDLE;
     VkPipeline m_accumulatePipeline = VK_NULL_HANDLE;
     VkPipeline m_tonemapPipeline = VK_NULL_HANDLE;
     VkPipeline m_bloomBrightPipeline = VK_NULL_HANDLE;
@@ -75,6 +79,11 @@ private:
     Image  m_accum;
     Image  m_bloomA;
     Image  m_bloomB;
+    Image  m_probeIrradiance;   // 探针辐照度图集（八面体，每探针 8x8）
+    Image  m_probeDepth;        // 探针深度图集
+    glm::ivec3 m_probeGrid{0, 0, 0};
+
+    const GpuScene* m_scene = nullptr;
 
     uint32_t m_frameCounter = 0;
     bool     m_statsPending = false;
