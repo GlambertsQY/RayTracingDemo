@@ -31,7 +31,37 @@ bool renderSettingsDiffer(const Settings& a, const Settings& b)
            a.fogDensity != b.fogDensity || a.fogAlbedo != b.fogAlbedo || a.fogAnisotropy != b.fogAnisotropy ||
            a.giMode != b.giMode || a.probeResolution != b.probeResolution ||
            a.probeHysteresis != b.probeHysteresis || a.probeIntensity != b.probeIntensity ||
-           a.probeOcclusion != b.probeOcclusion;
+           a.probeOcclusion != b.probeOcclusion ||
+           a.shadowTechnique != b.shadowTechnique || a.shadowCompare != b.shadowCompare ||
+           a.shadowSoftAngle != b.shadowSoftAngle || a.shadowFilterRadius != b.shadowFilterRadius ||
+           a.cleanShading != b.cleanShading;
+}
+
+// 2x2 阴影对比的图块标签与分隔线：即使隐藏 UI 也保留，便于直接看懂四个画面
+void drawShadowCompareOverlay(bool compare)
+{
+    if (!compare)
+    {
+        return;
+    }
+
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const float halfW = std::floor(size.x * 0.5f);
+    const float halfH = std::floor(size.y * 0.5f);
+
+    draw->AddLine(ImVec2(halfW, 0.0f), ImVec2(halfW, size.y), IM_COL32(255, 255, 255, 90), 1.0f);
+    draw->AddLine(ImVec2(0.0f, halfH), ImVec2(size.x, halfH), IM_COL32(255, 255, 255, 90), 1.0f);
+
+    auto labelBar = [draw](float x, float y, float width, const char* text) {
+        draw->AddRectFilled(ImVec2(x, y), ImVec2(x + width, y + 24.0f), IM_COL32(0, 0, 0, 150));
+        draw->AddText(ImVec2(x + 10.0f, y + 4.0f), IM_COL32(255, 255, 255, 240), text);
+    };
+
+    labelBar(0.0f, halfH - 24.0f, halfW, "CSM + PCF 3x3");
+    labelBar(halfW, halfH - 24.0f, size.x - halfW, "PCF 5x5 (single map)");
+    labelBar(0.0f, size.y - 24.0f, halfW, "PCSS (single map)");
+    labelBar(halfW, size.y - 24.0f, size.x - halfW, "Ray-traced soft shadows");
 }
 } // namespace
 
@@ -41,7 +71,6 @@ bool Application::init(Platform& platform, const Options& options)
     m_options = options;
     m_settings.sceneIndex = options.scene;
     m_settings.showUI = options.screenshot.empty();
-
 #if defined(__ANDROID__)
     m_settings.maxBounces = 2;
     m_settings.neeBounces = 1;
@@ -103,6 +132,8 @@ bool Application::init(Platform& platform, const Options& options)
 
     createFrameResources();
     m_rayTracer.init(m_context, m_resources, m_swapchain.format);
+    m_liquid.init(m_context, m_resources);
+    m_rayTracer.setLiquidBindings(m_liquid.bindings());
     m_ui.init(m_context, platform, m_swapchain.format, m_swapchain.imageCount(), m_swapchain.hdr());
     m_uiInitialized = true;
     platform.setImGuiInputEnabled(true);
@@ -232,7 +263,7 @@ void Application::destroyFrameResources()
 
 void Application::loadSceneIfNeeded(int sceneIndex)
 {
-    if (sceneIndex < 0 || sceneIndex > 4 || m_sceneLoaded[sceneIndex])
+    if (sceneIndex < 0 || sceneIndex > 6 || m_sceneLoaded[sceneIndex])
     {
         return;
     }
@@ -266,6 +297,18 @@ void Application::loadSceneIfNeeded(int sceneIndex)
     {
         m_scenes[4] = buildGiScene();
         m_sceneLoaded[4] = true;
+        return;
+    }
+    else if (sceneIndex == 5)
+    {
+        m_scenes[5] = buildShadowLabScene();
+        m_sceneLoaded[5] = true;
+        return;
+    }
+    else if (sceneIndex == 6)
+    {
+        m_scenes[6] = buildLiquidScene();
+        m_sceneLoaded[6] = true;
         return;
     }
 
@@ -340,6 +383,50 @@ void Application::updateScene(int sceneIndex)
         m_settings.neeBounces = 1;
 #endif
     }
+    else if (actualScene == 5)
+    {
+        // 阴影实验室：露天广场 + 低角度强阳光，默认单画面 CSM，2x2 对比可在 UI 中开启
+        m_settings.fogDensity = 0.0f;
+        m_settings.sunAzimuth = 35.0f;    // 右前方阳光：影子朝画面左后方展开，便于观察
+        m_settings.sunElevation = 30.0f;
+        m_settings.sunIntensity = 7.0f;
+        m_settings.envIntensity = 0.16f;
+        m_settings.fireflyClamp = 60.0f;
+        m_settings.giMode = false;
+        m_settings.animate = true;
+        m_settings.shadowTechnique = 6;   // CSM + PCF
+        m_settings.shadowSoftAngle = 3.0f;
+        m_settings.shadowFilterRadius = 1.0f;
+        m_settings.shadowCompare = 0;
+#if defined(__ANDROID__)
+        m_settings.maxBounces = 2;
+        m_settings.neeBounces = 1;
+#endif
+    }
+    else if (actualScene == 6)
+    {
+        // 液体烧杯：室内桌面 + 顶部柔光箱，无雾，实时液体动画不累积
+        m_settings.fogDensity = 0.0f;
+        m_settings.sunAzimuth = 32.0f;
+        m_settings.sunElevation = 58.0f;
+        m_settings.sunIntensity = 2.0f;
+        m_settings.envIntensity = 0.62f;
+        m_settings.fireflyClamp = 25.0f;
+        m_settings.exposure = 1.15f;
+        m_settings.giMode = false;
+        m_settings.animate = false;
+        m_settings.shadowTechnique = 1;   // RT 软阴影
+        m_settings.shadowSoftAngle = 2.0f;
+        m_settings.shadowCompare = 0;
+#if defined(__ANDROID__)
+        m_settings.maxBounces = 3;
+        m_settings.neeBounces = 1;
+#else
+        // 薄壁玻璃只需 2 次界面折射即可看到液体/背景，保留 5 跳用于液面与桌面
+        m_settings.maxBounces = 5;
+        m_settings.neeBounces = 5;
+#endif
+    }
     else
     {
         m_settings.fogDensity = 0.0f;
@@ -356,11 +443,27 @@ void Application::updateScene(int sceneIndex)
 #endif
     }
     m_fogDistance = std::max(scene.radius() * (actualScene >= 2 ? 1.15f : 3.0f), 12.0f);
+    // 阴影实验室默认使用确定性直接光照，避免路径追踪噪点干扰阴影对比
+    m_settings.cleanShading = (actualScene == 5);
+
+    if (m_options.animate >= 0)
+    {
+        m_settings.animate = m_options.animate != 0;
+    }
+    if (m_options.shadowTechnique >= 0)
+    {
+        m_settings.shadowTechnique = std::clamp(m_options.shadowTechnique, 0, 6);
+    }
+    if (m_options.shadowCompare >= 0)
+    {
+        m_settings.shadowCompare = std::clamp(m_options.shadowCompare, 0, 1);
+    }
 
     m_gpuScene.destroy();
     m_gpuScene.create(m_context, m_resources, scene);
 
     m_dynamicInstance = scene.dynamicInstance;
+    m_beakerInstance = scene.beakerInstance;
 
     updateRenderExtent();
     m_rayTracer.setScene(m_gpuScene, {m_renderWidth, m_renderHeight}, m_swapchain.extent);
@@ -399,6 +502,22 @@ void Application::updateScene(int sceneIndex)
         m_camera.yaw = 0.0f;
         m_camera.pitch = glm::radians(3.0f);
     }
+    else if (actualScene == 5)
+    {
+        // 站在广场前方（+z），近处包含落地球与高频栅栏，远处柱廊拉到长影
+        m_camera.target = glm::vec3(1.0f, 2.0f, 0.0f);
+        m_camera.distance = 17.0f;
+        m_camera.yaw = 0.0f;
+        m_camera.pitch = glm::radians(10.0f);
+    }
+    else if (actualScene == 6)
+    {
+        // 贴近桌面观察烧杯与液体，偏右前方便于看到玻璃壁折射
+        m_camera.target = glm::vec3(0.0f, 0.55f, 0.0f);
+        m_camera.distance = 2.35f;
+        m_camera.yaw = glm::radians(24.0f);
+        m_camera.pitch = glm::radians(12.0f);
+    }
     m_camera.aspect =
         static_cast<float>(m_swapchain.extent.width) / static_cast<float>(std::max(m_swapchain.extent.height, 1u));
     m_lastCameraPos = m_camera.position();
@@ -414,6 +533,15 @@ void Application::updateScene(int sceneIndex)
     m_probeResetPending = true;
     m_accumulatedFrames = 0;
     m_resetAccumulation = true;
+
+    // 液体仿真只在烧杯场景激活；粒子 SSBO 与光追描述符保持不变（零拷贝）
+    m_liquid.setActive(actualScene == 6);
+    // 立即刷新常量中的活跃粒子数：非烧杯场景 counts.w = 0，路径追踪直接跳过液体求交
+    m_liquid.setFrame(glm::mat4(1.0f), 1.0f / 60.0f);
+    if (actualScene == 6)
+    {
+        resetBeaker();
+    }
 }
 
 void Application::updateProbeGrid()
@@ -474,6 +602,59 @@ void Application::updateAnimation(float dtSeconds)
     if (!m_settings.giMode)
     {
         m_resetAccumulation = true;
+    }
+}
+
+void Application::resetBeaker()
+{
+    m_beakerTilt = 0.0f;
+    m_beakerYaw = 0.0f;
+    const glm::mat4 transform(1.0f);
+
+    if (m_beakerInstance >= 0 && m_activeScene >= 0 &&
+        m_beakerInstance < static_cast<int>(m_scenes[m_activeScene].instances.size()))
+    {
+        m_scenes[m_activeScene].instances[m_beakerInstance].transform = transform;
+        m_gpuScene.setInstanceTransform(static_cast<uint32_t>(m_beakerInstance), transform);
+    }
+
+    const glm::mat4 beakerTransform = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f)) * transform;
+    m_liquid.reset(beakerTransform);
+    m_liquidSettleFrames = 120;
+    m_resetAccumulation = true;
+    m_settings.pauseLiquid = false;
+}
+
+void Application::updateBeaker(float dtSeconds)
+{
+    if (m_activeScene != 6 || m_beakerInstance < 0)
+    {
+        return;
+    }
+
+    if (m_settings.animate)
+    {
+        // 自动演示：缓慢左右倾倒，便于观察液体晃动与泼洒
+        m_beakerTilt = std::sin(m_animPhase * 0.75f) * 0.52f + std::sin(m_animPhase * 1.9f) * 0.08f;
+        m_beakerYaw = std::sin(m_animPhase * 0.31f) * 0.45f;
+    }
+
+    // 烧杯绕杯底中心倾斜，液体碰撞在局部空间计算，倾倒后可自然洒到桌面
+    const glm::mat4 transform =
+        glm::translate(glm::mat4(1.0f), glm::vec3(0.0f)) *
+        glm::rotate(glm::mat4(1.0f), m_beakerYaw, glm::vec3(0.0f, 1.0f, 0.0f)) *
+        glm::rotate(glm::mat4(1.0f), m_beakerTilt, glm::vec3(1.0f, 0.0f, 0.0f));
+
+    m_gpuScene.setInstanceTransform(static_cast<uint32_t>(m_beakerInstance), transform);
+    m_liquid.setFrame(transform, dtSeconds);
+
+    if (m_liquidSettleFrames > 0 || m_settings.animate)
+    {
+        m_resetAccumulation = true;
+        if (m_liquidSettleFrames > 0)
+        {
+            --m_liquidSettleFrames;
+        }
     }
 }
 
@@ -596,13 +777,32 @@ void Application::applyInput(const FrameInput& input)
     const bool uiCaptured = m_settings.showUI && ImGui::GetIO().WantCaptureMouse;
     if (!uiCaptured)
     {
-        if (glm::dot(input.orbitDelta, input.orbitDelta) > 0.0f)
+        if (m_activeScene == 6)
         {
-            m_camera.orbit(input.orbitDelta.x, input.orbitDelta.y);
+            // 烧杯场景：左键拖拽倾斜/旋转烧杯（倒液），右键拖拽环绕相机，滚轮缩放
+            if (glm::dot(input.orbitDelta, input.orbitDelta) > 0.0f)
+            {
+                m_settings.animate = false;
+                m_beakerTilt = std::clamp(m_beakerTilt + input.orbitDelta.y * 0.0045f, -0.98f, 0.98f);
+                m_beakerYaw += input.orbitDelta.x * 0.005f;
+                m_liquidSettleFrames = 150;
+                m_resetAccumulation = true;
+            }
+            if (glm::dot(input.panDelta, input.panDelta) > 0.0f)
+            {
+                m_camera.orbit(input.panDelta.x, input.panDelta.y);
+            }
         }
-        if (glm::dot(input.panDelta, input.panDelta) > 0.0f)
+        else
         {
-            m_camera.pan(input.panDelta.x, input.panDelta.y);
+            if (glm::dot(input.orbitDelta, input.orbitDelta) > 0.0f)
+            {
+                m_camera.orbit(input.orbitDelta.x, input.orbitDelta.y);
+            }
+            if (glm::dot(input.panDelta, input.panDelta) > 0.0f)
+            {
+                m_camera.pan(input.panDelta.x, input.panDelta.y);
+            }
         }
         if (std::abs(input.zoomDelta) > 1e-6f)
         {
@@ -641,6 +841,11 @@ void Application::updateConstants()
         // GI 模式不做时域累积，保持单样本实时刷新
         samplesPerFrame = 1;
     }
+    else if (m_activeScene == 6)
+    {
+        // 液体场景每帧都在变化，保持 1 spp；由累积缓冲收敛，避免 3 spp 拖慢交互
+        samplesPerFrame = 1;
+    }
     else if (m_staticFrames >= 2)
     {
         samplesPerFrame = std::max(samplesPerFrame, 3u);
@@ -649,7 +854,8 @@ void Application::updateConstants()
     m_constants.lightCount = m_gpuScene.lightCount;
     m_constants.flags = (m_swapchain.hdr() ? 1u : 0u) | (m_activeScene == 2 ? 2u : 0u) |
                         (m_settings.giMode ? 4u : 0u) | (m_probeResetPending ? 8u : 0u) |
-                        (m_settings.giMode && m_settings.animate ? 16u : 0u);
+                        (m_settings.giMode && m_settings.animate ? 16u : 0u) |
+                        (m_settings.cleanShading ? 32u : 0u);
     m_probeResetPending = false;
     m_constants.fov = m_camera.fovY;
 
@@ -702,6 +908,13 @@ void Application::updateConstants()
     m_constants.probeIntensity = std::max(m_settings.probeIntensity, 0.0f);
     m_constants.giFrameIndex = m_giFrameIndex;
     m_constants.probeOcclusion = m_settings.probeOcclusion ? 1.0f : 0.0f;
+
+    // 阴影技术
+    m_constants.shadowTechnique =
+        static_cast<uint32_t>(std::clamp(m_settings.shadowTechnique, 0, 6));
+    m_constants.shadowCompare = static_cast<uint32_t>(std::clamp(m_settings.shadowCompare, 0, 1));
+    m_constants.shadowSoftAngle = glm::radians(std::clamp(m_settings.shadowSoftAngle, 0.0f, 10.0f));
+    m_constants.shadowFilterRadius = std::clamp(m_settings.shadowFilterRadius, 0.1f, 4.0f);
 }
 
 bool Application::drawUI()
@@ -709,6 +922,7 @@ bool Application::drawUI()
     bool switchScene = false;
     if (!m_settings.showUI)
     {
+        drawShadowCompareOverlay(m_settings.shadowCompare != 0);
         return false;
     }
 
@@ -719,9 +933,10 @@ bool Application::drawUI()
     ImGui::Begin("Ray Tracer");
 
     static const char* scenes[] = {"Procedural (instanced)", "Sponza (glTF)", "HDR Showcase (sunset fog)",
-                                   "Sunlit Gallery (light shafts)", "Dynamic GI Room (probes)", nullptr};
+                                   "Sunlit Gallery (light shafts)", "Dynamic GI Room (probes)",
+                                   "Shadow Lab (CSM / PCF / PCSS / RT)", "Liquid Beaker (GPU PBF + RT)", nullptr};
     int sceneIndex = m_settings.sceneIndex;
-    if (ImGui::Combo("Scene", &sceneIndex, scenes, 5))
+    if (ImGui::Combo("Scene", &sceneIndex, scenes, 7))
     {
         m_settings.sceneIndex = sceneIndex;
         switchScene = true;
@@ -729,6 +944,29 @@ bool Application::drawUI()
     if (m_settings.sceneIndex == 3)
     {
         ImGui::TextDisabled("HDR reference bars (hanging board): 0.5x / 1x / 2x / 5x / 10x paper white");
+    }
+    if (m_settings.sceneIndex == 6)
+    {
+        ImGui::TextDisabled("GPU liquid: compute simulation -> same particle SSBO -> ray traced (zero-copy)");
+        ImGui::TextDisabled("LMB drag: tilt / pour beaker   RMB drag: orbit camera   Wheel: zoom");
+        ImGui::Checkbox("Auto tilt (demo)", &m_settings.animate);
+        float tiltDegrees = glm::degrees(m_beakerTilt);
+        if (ImGui::SliderFloat("Beaker tilt", &tiltDegrees, -55.0f, 55.0f, "%.0f deg"))
+        {
+            m_settings.animate = false;
+            m_beakerTilt = glm::radians(tiltDegrees);
+            m_liquidSettleFrames = 150;
+            m_resetAccumulation = true;
+        }
+        if (ImGui::Button("Reset beaker + liquid"))
+        {
+            resetBeaker();
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Pause liquid", &m_settings.pauseLiquid);
+        ImGui::SameLine();
+        ImGui::Text("| %u particles", m_liquid.activeCount());
+        ImGui::TextDisabled("Sim: CS hash-grid position constraints | Water: analytic ray-sphere union");
     }
 
     if (m_rayTracer.backendAvailable(RayTracer::Backend::RayTracingPipeline) &&
@@ -759,6 +997,30 @@ bool Application::drawUI()
     {
         ImGui::Checkbox("Animate (sun + object)", &m_settings.animate);
     }
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Sun shadows");
+    static const char* shadowTechniques[] = {
+        "Ray traced (hard)", "Ray traced (soft)", "Shadow map (hard)", "PCF 3x3",
+        "PCF 5x5",           "PCSS",              "CSM + PCF",         nullptr};
+    // 2x2 对比模式固定使用四种技术，单技术选择被覆盖
+    ImGui::BeginDisabled(m_settings.shadowCompare != 0);
+    ImGui::Combo("Technique", &m_settings.shadowTechnique, shadowTechniques, 7);
+    ImGui::EndDisabled();
+    static const char* shadowCompareModes[] = {"Off", "2x2 comparison", nullptr};
+    ImGui::Combo("Compare", &m_settings.shadowCompare, shadowCompareModes, 2);
+    if (m_settings.shadowTechnique <= 1)
+    {
+        ImGui::SliderFloat("Sun softness", &m_settings.shadowSoftAngle, 0.0f, 6.0f, "%.1f deg");
+    }
+    else
+    {
+        ImGui::SliderFloat("Filter radius", &m_settings.shadowFilterRadius, 0.25f, 3.0f, "%.2f");
+    }
+    ImGui::Checkbox("Clean direct light", &m_settings.cleanShading);
+    ImGui::TextDisabled("Deterministic sun/lights; disables path-traced GI so shadow-map modes stay noise-free");
+    ImGui::TextDisabled("Only the sun shadow term changes; GI and analytic lights stay identical");
+    ImGui::TextDisabled("Cues: slat-fence stripe sharpness, sphere contact hardening, pillar penumbra");
 
     ImGui::SliderInt("Max bounces", &m_settings.maxBounces, 1, 8);
     ImGui::SliderInt("NEE bounces", &m_settings.neeBounces, 0, 4);
@@ -817,7 +1079,7 @@ bool Application::drawUI()
 
     ImGui::Separator();
 #if defined(__ANDROID__)
-    ImGui::TextUnformatted("One finger: orbit");
+    ImGui::TextUnformatted("One finger: orbit / tilt beaker");
     ImGui::TextUnformatted("Two fingers: pan / pinch zoom");
     ImGui::TextUnformatted("Back: toggle UI");
     if (ImGui::Button("Exit"))
@@ -825,7 +1087,14 @@ bool Application::drawUI()
         m_platform->requestClose();
     }
 #else
-    ImGui::TextUnformatted("LMB: orbit  RMB: pan  Wheel: zoom");
+    if (m_activeScene == 6)
+    {
+        ImGui::TextUnformatted("LMB: tilt beaker   RMB: orbit   Wheel: zoom");
+    }
+    else
+    {
+        ImGui::TextUnformatted("LMB: orbit  RMB: pan  Wheel: zoom");
+    }
     ImGui::TextUnformatted("F1: toggle UI");
 #endif
     ImGui::End();
@@ -838,6 +1107,12 @@ bool Application::drawUI()
     ImGui::Text("Render: %ux%u (%.2f)", m_renderWidth, m_renderHeight, m_settings.renderScale);
     ImGui::Text("Output: %ux%u", m_swapchain.extent.width, m_swapchain.extent.height);
     ImGui::Text("Backend: %s", m_rayTracer.backendName());
+    {
+        static const char* shadowNames[] = {"RT hard", "RT soft", "Shadow map", "PCF 3x3",
+                                            "PCF 5x5", "PCSS",    "CSM + PCF"};
+        const int technique = std::clamp(m_settings.shadowTechnique, 0, 6);
+        ImGui::Text("Shadow: %s%s", shadowNames[technique], m_settings.shadowCompare ? " (2x2 compare)" : "");
+    }
     if (m_settings.giMode)
     {
         ImGui::Text("GI: %dx%dx%d probes (%u), frame %u", m_probeCounts.x, m_probeCounts.y, m_probeCounts.z,
@@ -846,6 +1121,11 @@ bool Application::drawUI()
     ImGui::Text("Instances: %u", m_gpuScene.instanceCount);
     ImGui::Text("Triangles: %u", m_gpuScene.triangleCount);
     ImGui::Text("Lights: %u", m_gpuScene.lightCount);
+    if (m_activeScene == 6)
+    {
+        ImGui::Text("Liquid: %u particles (GPU compute)", m_liquid.activeCount());
+        ImGui::Text("Particle SSBO: sim CS + RT share, zero-copy");
+    }
     ImGui::Text("Fog: %.3f (g %.2f)", m_settings.fogDensity, m_settings.fogAnisotropy);
     if (m_swapchain.hdr())
     {
@@ -862,6 +1142,8 @@ bool Application::drawUI()
     ImGui::Text("GPU: %s", m_context.props.deviceName);
     ImGui::End();
 
+    drawShadowCompareOverlay(m_settings.shadowCompare != 0);
+
     return switchScene;
 }
 
@@ -869,6 +1151,12 @@ void Application::recordFrame(VkCommandBuffer cmd, uint32_t imageIndex, bool res
 {
     // 动态实例：先 refit TLAS，再更新探针与主射线
     m_gpuScene.recordTlasUpdate(cmd);
+
+    // GPU 液体仿真：compute 写入粒子 SSBO，随后光追直接读取同一块显存（零拷贝）
+    if (m_activeScene == 6 && !m_settings.pauseLiquid)
+    {
+        m_liquid.record(cmd);
+    }
 
     m_rayTracer.render(cmd, m_constants, resetAccumulation, m_swapchain.images[imageIndex],
                        m_swapchain.views[imageIndex],
@@ -973,6 +1261,10 @@ void Application::tick(Platform& platform, const FrameInput& input)
             m_giFrameIndex = 0;
             m_probeResetPending = true;
         }
+        if (before.pauseLiquid != m_settings.pauseLiquid)
+        {
+            m_resetAccumulation = true;
+        }
     }
 
     if (std::abs(before.hdrPeakNits - m_settings.hdrPeakNits) > 0.5f)
@@ -1005,7 +1297,9 @@ void Application::tick(Platform& platform, const FrameInput& input)
     vkWaitForFences(m_context.device, 1, &m_frameFence, VK_TRUE, UINT64_MAX);
 
     // 上一帧已完成，可安全写入实例缓冲并触发 TLAS refit
-    updateAnimation(m_frameMs * 0.001f);
+    const float frameDt = m_frameMs * 0.001f;
+    updateAnimation(frameDt);
+    updateBeaker(frameDt);
 
     uint32_t imageIndex = 0;
     const VkResult acquire = m_swapchain.acquireNext(m_context, m_imageAvailable, &imageIndex);
@@ -1171,6 +1465,7 @@ void Application::shutdown()
             m_uiInitialized = false;
         }
         m_rayTracer.shutdown();
+        m_liquid.shutdown();
         m_gpuScene.destroy();
         destroyFrameResources();
         m_swapchain.shutdown(m_context);

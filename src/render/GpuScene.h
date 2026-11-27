@@ -20,6 +20,11 @@ public:
     void setInstanceTransform(uint32_t instanceIndex, const glm::mat4& transform);
     void recordTlasUpdate(VkCommandBuffer cmd);
 
+    // CPU 侧几何数据：供光栅化阴影图 Pass 遍历实例
+    const std::vector<GpuMesh>&     meshes() const { return m_meshes; }
+    const std::vector<GpuInstance>& instances() const { return m_instances; }
+    const std::vector<glm::mat4>&   instanceTransforms() const { return m_instanceTransforms; }
+
     Buffer vertexBuffer;
     Buffer indexBuffer;
     Buffer meshBuffer;
@@ -45,4 +50,8 @@ private:
     Buffer m_tlasInstanceBuffer;
     std::vector<int32_t> m_instanceToTlas;   // 场景实例下标 -> TLAS 实例下标（-1 = 无效）
     bool m_tlasDirty = false;
+
+    std::vector<GpuMesh> m_meshes;
+    std::vector<GpuInstance> m_instances;
+    std::vector<glm::mat4> m_instanceTransforms;
 };

@@ -2,6 +2,8 @@
 
 #include "render/GpuScene.h"
 #include "render/RenderSettings.h"
+#include "render/ShadowMap.h"
+#include "sim/LiquidSim.h"
 #include "vulkan/Resources.h"
 
 #include <volk.h>
@@ -26,6 +28,8 @@ public:
     void setColorFormat(VkFormat colorFormat);
     // 设置探针网格分辨率（会重建探针图集并清空；需在 setScene 之前或之后调用均可）
     void setProbeGrid(const glm::ivec3& counts);
+    // 绑定液体粒子 SSBO（仿真写入、光追直接读取的同一份显存缓冲）
+    void setLiquidBindings(const LiquidBindings& bindings);
     void render(VkCommandBuffer cmd, const FrameConstants& constants, bool resetAccumulation,
                 VkImage colorImage, VkImageView colorView,
                 const std::function<void(VkCommandBuffer)>& overlay = nullptr);
@@ -75,6 +79,9 @@ private:
     Buffer m_sbt;
     Buffer m_constants;
     Buffer m_hdrStats;
+    Buffer m_dummyStorage;
+    Buffer m_dummyUniform;
+    LiquidBindings m_liquidBindings;
     Image  m_radiance;
     Image  m_accum;
     Image  m_bloomA;
@@ -82,6 +89,8 @@ private:
     Image  m_probeIrradiance;   // 探针辐照度图集（八面体，每探针 8x8）
     Image  m_probeDepth;        // 探针深度图集
     glm::ivec3 m_probeGrid{0, 0, 0};
+
+    ShadowMap m_shadowMap;
 
     const GpuScene* m_scene = nullptr;
 

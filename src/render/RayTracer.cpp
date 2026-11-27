@@ -70,8 +70,8 @@ void RayTracer::init(Context& context, Resources& resources, VkFormat colorForma
     }
 #endif
 
-    VkDescriptorSetLayoutBinding bindings[17]{};
-    for (uint32_t i = 0; i < 17; ++i)
+    VkDescriptorSetLayoutBinding bindings[23]{};
+    for (uint32_t i = 0; i < 23; ++i)
     {
         bindings[i].binding = i;
         bindings[i].descriptorCount = 1;
@@ -109,9 +109,22 @@ void RayTracer::init(Context& context, Resources& resources, VkFormat colorForma
     bindings[15].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     bindings[16].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     bindings[16].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    bindings[17].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[17].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    bindings[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[18].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    // 液体粒子：仿真 compute 写入，光追 raygen/compute 直接读取（同一 VkBuffer，零拷贝）
+    bindings[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[19].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    bindings[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[20].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    bindings[21].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[21].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    bindings[22].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[22].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 17;
+    layoutInfo.bindingCount = 23;
     layoutInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(context.device, &layoutInfo, nullptr, &m_setLayout) != VK_SUCCESS)
     {
@@ -136,6 +149,18 @@ void RayTracer::init(Context& context, Resources& resources, VkFormat colorForma
     {
         std::memset(m_hdrStats.mapped, 0, sizeof(float) * 4);
     }
+
+    // 非液体场景的占位描述符（shader 通过 counts.w == 0 直接跳过液体求交）
+    m_dummyStorage = resources.createBuffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+    m_dummyUniform = resources.createBuffer(sizeof(LiquidConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                            VMA_MEMORY_USAGE_CPU_TO_GPU, true);
+    if (m_dummyUniform.mapped)
+    {
+        std::memset(m_dummyUniform.mapped, 0, sizeof(LiquidConstants));
+    }
+
+    // 太阳阴影图：固定分辨率深度数组 + 逐实例深度 Pass
+    m_shadowMap.init(context, resources);
 
     // 先创建占位探针图集，保证描述符始终有有效视图
     m_probeGrid = glm::ivec3(0);
@@ -563,9 +588,9 @@ void RayTracer::createDescriptors(const GpuScene& scene)
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTextureCount + 1},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTextureCount + 2},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6},
     };
 
@@ -622,9 +647,25 @@ void RayTracer::createDescriptors(const GpuScene& scene)
     VkDescriptorBufferInfo statsInfo{m_hdrStats.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorImageInfo probeIrradianceInfo{VK_NULL_HANDLE, m_probeIrradiance.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo probeDepthInfo{VK_NULL_HANDLE, m_probeDepth.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo shadowMapInfo{m_shadowMap.sampler(), m_shadowMap.mapView(),
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorBufferInfo shadowConstantsInfo{m_shadowMap.constantsBuffer().buffer, 0, VK_WHOLE_SIZE};
 
-    VkWriteDescriptorSet writes[17]{};
-    for (uint32_t i = 0; i < 17; ++i)
+    VkBuffer liquidParticleBuffer =
+        m_liquidBindings.particles != VK_NULL_HANDLE ? m_liquidBindings.particles : m_dummyStorage.buffer;
+    VkBuffer liquidHeadsBuffer =
+        m_liquidBindings.renderHeads != VK_NULL_HANDLE ? m_liquidBindings.renderHeads : m_dummyStorage.buffer;
+    VkBuffer liquidNextBuffer =
+        m_liquidBindings.renderNext != VK_NULL_HANDLE ? m_liquidBindings.renderNext : m_dummyStorage.buffer;
+    VkBuffer liquidConstantsBuffer =
+        m_liquidBindings.constants != VK_NULL_HANDLE ? m_liquidBindings.constants : m_dummyUniform.buffer;
+    VkDescriptorBufferInfo liquidParticleInfo{liquidParticleBuffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo liquidHeadsInfo{liquidHeadsBuffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo liquidNextInfo{liquidNextBuffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo liquidConstantsInfo{liquidConstantsBuffer, 0, VK_WHOLE_SIZE};
+
+    VkWriteDescriptorSet writes[23]{};
+    for (uint32_t i = 0; i < 23; ++i)
     {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = m_set;
@@ -672,8 +713,33 @@ void RayTracer::createDescriptors(const GpuScene& scene)
     writes[16].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[16].pImageInfo = &probeDepthInfo;
 
-    vkUpdateDescriptorSets(m_context->device, 17, writes, 0, nullptr);
+    writes[17].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[17].pImageInfo = &shadowMapInfo;
+
+    writes[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[18].pBufferInfo = &shadowConstantsInfo;
+
+    writes[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[19].pBufferInfo = &liquidParticleInfo;
+    writes[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[20].pBufferInfo = &liquidHeadsInfo;
+    writes[21].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[21].pBufferInfo = &liquidNextInfo;
+    writes[22].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[22].pBufferInfo = &liquidConstantsInfo;
+
+    vkUpdateDescriptorSets(m_context->device, 23, writes, 0, nullptr);
     m_sceneBound = true;
+}
+
+void RayTracer::setLiquidBindings(const LiquidBindings& bindings)
+{
+    m_liquidBindings = bindings;
+    if (m_sceneBound && m_scene)
+    {
+        vkDeviceWaitIdle(m_context->device);
+        createDescriptors(*m_scene);
+    }
 }
 
 void RayTracer::setScene(const GpuScene& scene, VkExtent2D renderExtent, VkExtent2D outputExtent)
@@ -687,6 +753,7 @@ void RayTracer::setScene(const GpuScene& scene, VkExtent2D renderExtent, VkExten
     }
     m_outputExtent = outputExtent;
     m_scene = &scene;
+    m_shadowMap.setScene(scene);
     createDescriptors(scene);
 }
 
@@ -740,6 +807,10 @@ void RayTracer::render(VkCommandBuffer cmd, const FrameConstants& constants, boo
 
     const bool useRayTracing = m_backend == Backend::RayTracingPipeline && backendAvailable(Backend::RayTracingPipeline);
     const bool useRayQuery = !useRayTracing && backendAvailable(Backend::RayQueryCompute);
+
+    // ------------------------------------------- 太阳阴影图（传统/级联阴影）
+    m_shadowMap.update(constants);
+    m_shadowMap.record(cmd);
 
     // ------------------------------------------- 动态 GI：探针辐照度更新
     const bool giMode = (constants.flags & 4u) != 0u;
@@ -960,12 +1031,16 @@ void RayTracer::shutdown()
     m_resources->destroyBuffer(m_sbt);
     m_resources->destroyBuffer(m_constants);
     m_resources->destroyBuffer(m_hdrStats);
+    m_resources->destroyBuffer(m_dummyStorage);
+    m_resources->destroyBuffer(m_dummyUniform);
     m_resources->destroyImage(m_radiance);
     m_resources->destroyImage(m_accum);
     m_resources->destroyImage(m_bloomA);
     m_resources->destroyImage(m_bloomB);
     m_resources->destroyImage(m_probeIrradiance);
     m_resources->destroyImage(m_probeDepth);
+
+    m_shadowMap.destroy();
 
     m_context = nullptr;
     m_resources = nullptr;

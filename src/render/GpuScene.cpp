@@ -27,6 +27,9 @@ void GpuScene::create(Context& context, Resources& resources, const Scene& scene
     m_context = &context;
     m_resources = &resources;
     triangleCount = 0;
+    m_meshes.clear();
+    m_instances.clear();
+    m_instanceTransforms.clear();
 
     // -------------------------------------------------------------- 合并几何
     std::vector<Vertex> vertices;
@@ -53,14 +56,16 @@ void GpuScene::create(Context& context, Resources& resources, const Scene& scene
 
     vertexBuffer = resources.createBuffer(
         std::max<VkDeviceSize>(1, vertices.size() * sizeof(Vertex)),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
         VMA_MEMORY_USAGE_CPU_ONLY, true);
     resources.uploadBuffer(vertexBuffer, vertices.data(), vertices.size() * sizeof(Vertex));
 
     indexBuffer = resources.createBuffer(
         std::max<VkDeviceSize>(1, indices.size() * sizeof(uint32_t)),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
         VMA_MEMORY_USAGE_CPU_ONLY, true);
     resources.uploadBuffer(indexBuffer, indices.data(), indices.size() * sizeof(uint32_t));
@@ -68,18 +73,22 @@ void GpuScene::create(Context& context, Resources& resources, const Scene& scene
     meshBuffer = resources.createBuffer(std::max<VkDeviceSize>(1, meshes.size() * sizeof(GpuMesh)),
                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_ONLY, true);
     resources.uploadBuffer(meshBuffer, meshes.data(), meshes.size() * sizeof(GpuMesh));
+    m_meshes = meshes;
 
     // -------------------------------------------------------------- 实例/材质
     std::vector<GpuInstance> gpuInstances;
     gpuInstances.reserve(scene.instances.size());
+    m_instanceTransforms.reserve(scene.instances.size());
     for (const Instance& inst : scene.instances)
     {
         GpuInstance g{};
         g.meshIndex = static_cast<uint32_t>(inst.mesh);
         g.materialOverride = inst.material;
         gpuInstances.push_back(g);
+        m_instanceTransforms.push_back(inst.transform);
     }
     instanceCount = static_cast<uint32_t>(gpuInstances.size());
+    m_instances = gpuInstances;
 
     instanceBuffer = resources.createBuffer(std::max<VkDeviceSize>(1, gpuInstances.size() * sizeof(GpuInstance)),
                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_ONLY, true);
@@ -256,6 +265,10 @@ void GpuScene::setInstanceTransform(uint32_t instanceIndex, const glm::mat4& tra
 
     auto* instances = static_cast<VkAccelerationStructureInstanceKHR*>(m_tlasInstanceBuffer.mapped);
     instances[tlasIndex].transform = toTransformMatrix(transform);
+    if (instanceIndex < m_instanceTransforms.size())
+    {
+        m_instanceTransforms[instanceIndex] = transform;
+    }
     m_tlasDirty = true;
 }
 
@@ -291,6 +304,9 @@ void GpuScene::destroy()
     m_resources->destroyBuffer(lightBuffer);
     m_resources->destroyBuffer(m_tlasInstanceBuffer);
     m_instanceToTlas.clear();
+    m_meshes.clear();
+    m_instances.clear();
+    m_instanceTransforms.clear();
     m_tlasDirty = false;
 
     for (auto& texture : textures)

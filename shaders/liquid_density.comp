@@ -1,0 +1,98 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_scalar_block_layout : require
+
+#include "shared/liquid_types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// PBF（Position Based Fluids）密度/拉格朗日乘子计算。
+// 密度使用 poly6 核，梯度使用 spiky 核；输出 lambda 供压力投影使用。
+layout(scalar, set = 0, binding = 0) readonly buffer ParticlesA { LiquidParticle gParticlesA[]; };
+layout(scalar, set = 0, binding = 1) readonly buffer ParticlesB { LiquidParticle gParticlesB[]; };
+layout(set = 0, binding = 2) readonly buffer SimHeads { uint gSimHeads[]; };
+layout(set = 0, binding = 3) readonly buffer SimNext { uint gSimNext[]; };
+layout(scalar, set = 0, binding = 6) uniform LiquidConstantsBlock { LiquidConstants lc; };
+layout(set = 0, binding = 7) writeonly buffer Lambdas { float gLambda[]; };
+
+const float kPi = 3.14159265358979323846;
+
+float poly6(float r2, float h)
+{
+    const float h2 = h * h;
+    if (r2 >= h2)
+    {
+        return 0.0;
+    }
+    const float d = h2 - r2;
+    return 315.0 / (64.0 * kPi * pow(h, 9.0)) * d * d * d;
+}
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= lc.counts.x)
+    {
+        return;
+    }
+
+    const bool useA = lc.runtime.x == 0u;
+    const LiquidParticle particle = useA ? gParticlesA[index] : gParticlesB[index];
+    if (particle.position.w < 0.5)
+    {
+        gLambda[index] = 0.0;
+        return;
+    }
+
+    const float h = lc.simParams.y;
+    const float h2 = h * h;
+    const float spiky = -45.0 / (kPi * pow(h, 6.0));
+    const ivec3 baseCell = liquidCell(particle.position.xyz, lc.boundsMin.xyz, h);
+
+    float density = poly6(0.0, h);
+    vec3 gradientSum = vec3(0.0);
+    float gradientSquared = 0.0;
+
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const uint bucket = liquidHash(baseCell + ivec3(dx, dy, dz)) & lc.counts.y;
+                uint other = gSimHeads[bucket];
+                int guard = 0;
+                while (other != 0xFFFFFFFFu && guard < 64)
+                {
+                    if (other != index)
+                    {
+                        const LiquidParticle neighbor = useA ? gParticlesA[other] : gParticlesB[other];
+                        if (neighbor.position.w > 0.5)
+                        {
+                            const vec3 delta = particle.position.xyz - neighbor.position.xyz;
+                            const float distanceSquared = dot(delta, delta);
+                            if (distanceSquared < h2 && distanceSquared > 1e-12)
+                            {
+                                density += poly6(distanceSquared, h);
+
+                                const float distance = sqrt(distanceSquared);
+                                const float hmr = h - distance;
+                                const vec3 gradient = spiky * hmr * hmr * (delta / distance);
+                                gradientSum += gradient;
+                                gradientSquared += dot(gradient, gradient);
+                            }
+                        }
+                    }
+                    other = gSimNext[other];
+                    ++guard;
+                }
+            }
+        }
+    }
+
+    const float restDensity = max(lc.waterColor.w, 1e-3);
+    const float constraint = density / restDensity - 1.0;
+    const float denominator =
+        (dot(gradientSum, gradientSum) + gradientSquared) / (restDensity * restDensity) + 1e-6;
+    gLambda[index] = -constraint / denominator;
+}

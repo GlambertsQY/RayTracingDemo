@@ -41,6 +41,13 @@ struct FrameConstants
     float     probeIntensity;      // 间接光强度倍率
     uint32_t  giFrameIndex;        // GI 帧序号（探针时域更新/抖动使用）
     float     probeOcclusion;      // 深度可见性权重（0 = 关闭）
+
+    // ---- 阴影技术（太阳直接光可见性）
+    uint32_t  shadowTechnique;     // 0 = RT 硬阴影, 1 = RT 软阴影, 2 = 阴影图, 3 = PCF 3x3,
+                                   // 4 = PCF 5x5, 5 = PCSS, 6 = CSM + PCF
+    uint32_t  shadowCompare;       // 0 = 关闭, 1 = 2x2 同屏对比（CSM/PCF5/PCSS/RT 软影）
+    float     shadowSoftAngle;     // RT 软阴影：太阳视张角（弧度）
+    float     shadowFilterRadius;  // PCF / PCSS 采样半径倍率
 };
 
 static_assert(offsetof(FrameConstants, outputResolution) == 144, "FrameConstants layout mismatch");
@@ -58,6 +65,11 @@ static_assert(offsetof(FrameConstants, probeHysteresis) == 216, "FrameConstants 
 static_assert(offsetof(FrameConstants, probeIntensity) == 220, "FrameConstants layout mismatch");
 static_assert(offsetof(FrameConstants, giFrameIndex) == 224, "FrameConstants layout mismatch");
 static_assert(offsetof(FrameConstants, probeOcclusion) == 228, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, shadowTechnique) == 232, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, shadowCompare) == 236, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, shadowSoftAngle) == 240, "FrameConstants layout mismatch");
+static_assert(offsetof(FrameConstants, shadowFilterRadius) == 244, "FrameConstants layout mismatch");
+static_assert(sizeof(FrameConstants) == 248, "FrameConstants layout mismatch");
 
 struct GpuMaterial
 {
@@ -127,4 +139,12 @@ struct Settings
     float probeIntensity  = 1.0f;    // 间接光强度
     bool  probeOcclusion  = true;    // 深度可见性测试，抑制漏光
     bool  animate         = false;   // 动画太阳 / 移动物体
+
+    // ---- 太阳阴影技术
+    int   shadowTechnique = 0;       // 0 = RT 硬阴影 ... 6 = CSM + PCF
+    int   shadowCompare   = 0;       // 0 = 关闭, 1 = 2x2 同屏对比
+    float shadowSoftAngle = 2.0f;    // 度
+    float shadowFilterRadius = 1.0f;
+    bool  cleanShading    = false;   // 确定性直接光照（阴影对比用，关闭路径追踪噪点）
+    bool  pauseLiquid     = false;   // 液体烧杯场景：暂停仿真以观察/累积收敛
 };

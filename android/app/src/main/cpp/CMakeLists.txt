@@ -80,6 +80,9 @@ set(SHADER_COMMON
   ${SHADER_SRC_DIR}/shared/volumetric.glsl
   ${SHADER_SRC_DIR}/shared/lighting.glsl
   ${SHADER_SRC_DIR}/shared/gi.glsl
+  ${SHADER_SRC_DIR}/shared/shadow.glsl
+  ${SHADER_SRC_DIR}/shared/liquid_types.glsl
+  ${SHADER_SRC_DIR}/shared/liquid.glsl
 )
 
 set(SHADER_FILES
@@ -99,6 +102,12 @@ set(SHADER_FILES
   imgui_hdr.frag
   path_tracer.comp
   ddgi_probe.comp
+  shadow_sm.vert
+  shadow_sm.frag
+  liquid_predict.comp
+  liquid_density.comp
+  liquid_relax.comp
+  liquid_render_grid.comp
 )
 
 set(SHADER_SPV "")

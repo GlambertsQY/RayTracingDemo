@@ -1,0 +1,182 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_scalar_block_layout : require
+
+#include "shared/liquid_types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// PBF 压力投影：读取当前求解缓冲与 lambda，施加位置修正、粘性、烧杯/桌面碰撞，
+// 写入另一份缓冲（A/B 交替）。每帧 2 子步 × 3 次迭代，最终结果总在 A。
+layout(scalar, set = 0, binding = 0) buffer ParticlesA { LiquidParticle gParticlesA[]; };
+layout(scalar, set = 0, binding = 1) buffer ParticlesB { LiquidParticle gParticlesB[]; };
+layout(set = 0, binding = 2) readonly buffer SimHeads { uint gSimHeads[]; };
+layout(set = 0, binding = 3) readonly buffer SimNext { uint gSimNext[]; };
+layout(scalar, set = 0, binding = 6) uniform LiquidConstantsBlock { LiquidConstants lc; };
+layout(set = 0, binding = 7) readonly buffer Lambdas { float gLambda[]; };
+
+const float kPi = 3.14159265358979323846;
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= lc.counts.x)
+    {
+        return;
+    }
+
+    const bool useA = lc.runtime.x == 0u;
+    const LiquidParticle particle = useA ? gParticlesA[index] : gParticlesB[index];
+    if (particle.position.w < 0.5)
+    {
+        if (useA)
+        {
+            gParticlesB[index] = particle;
+        }
+        else
+        {
+            gParticlesA[index] = particle;
+        }
+        return;
+    }
+
+    const float dt = lc.simParams.x;
+    const float h = lc.simParams.y;
+    const float h2 = h * h;
+    const float particleRadius = lc.waterParams.w;   // 用渲染半径做碰撞，保证可见球体不穿玻璃/桌面
+    const float restDensity = max(lc.waterColor.w, 1e-3);
+    const float spiky = -45.0 / (kPi * pow(h, 6.0));
+
+    vec3 position = particle.position.xyz;
+    vec3 velocity = particle.velocity.xyz;
+
+    const float selfLambda = gLambda[index];
+    const ivec3 baseCell = liquidCell(position, lc.boundsMin.xyz, h);
+
+    vec3 pressureDelta = vec3(0.0);
+    vec3 velocitySum = vec3(0.0);
+    float weightSum = 0.0;
+
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const uint bucket = liquidHash(baseCell + ivec3(dx, dy, dz)) & lc.counts.y;
+                uint other = gSimHeads[bucket];
+                int guard = 0;
+                while (other != 0xFFFFFFFFu && guard < 64)
+                {
+                    if (other != index)
+                    {
+                        const LiquidParticle neighbor = useA ? gParticlesA[other] : gParticlesB[other];
+                        if (neighbor.position.w > 0.5)
+                        {
+                            const vec3 delta = position - neighbor.position.xyz;
+                            const float distanceSquared = dot(delta, delta);
+                            if (distanceSquared < h2 && distanceSquared > 1e-12)
+                            {
+                                const float distance = sqrt(distanceSquared);
+                                const float hmr = h - distance;
+                                const vec3 gradient = spiky * hmr * hmr * (delta / distance);
+                                pressureDelta += (selfLambda + gLambda[other]) * gradient;
+
+                                const float weight = hmr / h;
+                                velocitySum += neighbor.velocity.xyz * weight;
+                                weightSum += weight;
+                            }
+                        }
+                    }
+                    other = gSimNext[other];
+                    ++guard;
+                }
+            }
+        }
+    }
+
+    pressureDelta /= restDensity;
+    // 限幅防止数值爆点；PBF 正常修正量远小于此
+    const float maxDelta = h * 0.25;
+    const float deltaLength = length(pressureDelta);
+    if (deltaLength > maxDelta)
+    {
+        pressureDelta *= maxDelta / deltaLength;
+    }
+
+    position += pressureDelta;
+    velocity += pressureDelta / max(dt, 1e-4);
+
+    if (weightSum > 0.0)
+    {
+        const vec3 averageVelocity = velocitySum / weightSum;
+        velocity = mix(velocity, averageVelocity, clamp(lc.waterParams.y * dt, 0.0, 0.25));
+    }
+
+    // ---------------------------------------------------- 烧杯内壁 / 杯底碰撞
+    vec3 localPosition = (lc.worldToBeaker * vec4(position, 1.0)).xyz;
+    vec3 localVelocity = mat3(lc.worldToBeaker) * velocity;
+
+    const float bottom = lc.beakerShape.y;
+    const float rim = lc.beakerShape.z;
+    if (localPosition.y < bottom)
+    {
+        localPosition.y = bottom;
+        if (localVelocity.y < 0.0)
+        {
+            localVelocity.y = -localVelocity.y * lc.simParams.w;
+        }
+        localVelocity.xz *= 0.98;
+    }
+
+    const float maxRadius = lc.beakerShape.x - particleRadius;
+    const float radius = length(localPosition.xz);
+    if (radius > maxRadius && localPosition.y < rim && localPosition.y > bottom - particleRadius)
+    {
+        const vec2 radialDir = radius > 1e-5 ? localPosition.xz / radius : vec2(1.0, 0.0);
+        localPosition.xz = radialDir * maxRadius;
+        const float radialVelocity = dot(localVelocity.xz, radialDir);
+        if (radialVelocity > 0.0)
+        {
+            localVelocity.xz -= radialDir * radialVelocity * (1.0 + lc.simParams.w);
+        }
+        localVelocity.xz *= 0.98;
+    }
+
+    position = (lc.beakerToWorld * vec4(localPosition, 1.0)).xyz;
+    velocity = mat3(lc.beakerToWorld) * localVelocity;
+
+    // -------------------------------------------------------------- 桌面碰撞
+    const float tableHeight = lc.gravity.w + particleRadius;
+    if (position.y < tableHeight)
+    {
+        position.y = tableHeight;
+        if (velocity.y < 0.0)
+        {
+            velocity.y = -velocity.y * lc.simParams.w;
+        }
+        velocity.xz *= 0.92;
+    }
+
+    position = clamp(position, lc.boundsMin.xyz + vec3(particleRadius), lc.boundsMax.xyz - vec3(particleRadius));
+    const float speed = length(velocity);
+    if (speed > 14.0)
+    {
+        velocity *= 14.0 / speed;
+    }
+    if (any(isnan(position)) || any(isinf(position)) || any(isnan(velocity)) || any(isinf(velocity)))
+    {
+        position = vec3(0.0f, tableHeight, 0.0f);
+        velocity = vec3(0.0);
+    }
+
+    const LiquidParticle result = LiquidParticle(vec4(position, 1.0), vec4(velocity, 0.0));
+    if (useA)
+    {
+        gParticlesB[index] = result;
+    }
+    else
+    {
+        gParticlesA[index] = result;
+    }
+}

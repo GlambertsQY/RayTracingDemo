@@ -90,6 +90,12 @@ struct FrameConstants
     float probeIntensity;   // 间接光强度倍率
     uint giFrameIndex;      // GI 帧序号
     float probeOcclusion;   // 深度可见性权重
+
+    // 阴影技术（太阳直接光可见性）
+    uint shadowTechnique;   // 0 = RT 硬阴影 ... 6 = CSM + PCF
+    uint shadowCompare;     // 0 = 关闭, 1 = 2x2 对比
+    float shadowSoftAngle;  // RT 软阴影太阳视张角（弧度）
+    float shadowFilterRadius;
 };
 
 layout(scalar, set = 0, binding = 1) uniform FrameConstantsBlock
@@ -272,7 +278,8 @@ vec4 sampleTexture(int index, vec2 uv)
 }
 
 // -------------------------------------------------------------------- 光
-vec3 skyRadiance(vec3 direction)
+// 天空渐变（不含太阳盘），供环境光近似使用
+vec3 skyGradient(vec3 direction)
 {
     const float y = clamp(direction.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 ground = vec3(0.16, 0.15, 0.14);
@@ -287,7 +294,12 @@ vec3 skyRadiance(vec3 direction)
     }
     vec3 color = mix(ground, horizon, smoothstep(0.40, 0.52, y));
     color = mix(color, zenith, smoothstep(0.52, 0.95, y));
-    color *= fc.envIntensity;
+    return color * fc.envIntensity;
+}
+
+vec3 skyRadiance(vec3 direction)
+{
+    vec3 color = skyGradient(direction);
 
     // 太阳盘与光晕：保证画面中存在真正的峰值像素（配合 bloom 产生眩光）
     const vec3 sunDir = normalize(fc.sunDir.xyz);

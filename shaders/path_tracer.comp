@@ -40,6 +40,7 @@ bool traceOcclusion(vec3 origin, vec3 direction, float maxDistance)
 
 #include "shared/lighting.glsl"
 #include "shared/gi.glsl"
+#include "shared/liquid.glsl"
 
 PathHit tracePrimary(vec3 origin, vec3 direction)
 {
@@ -105,6 +106,12 @@ void main()
         return;
     }
 
+    // 阴影技术按像素决定：2x2 对比模式下四个图块各自使用一种算法
+    gShadowTechnique = shadowTechniqueForPixel(pixel);
+    ivec2 localPixel;
+    vec2 localResolution;
+    shadowResolvePixel(pixel, localPixel, localResolution);
+
     const int sampleCount = max(int(fc.samplesPerFrame), 1);
     vec3 total = vec3(0.0);
 
@@ -114,11 +121,11 @@ void main()
 
         const uint globalSample = fc.frameIndex * uint(sampleCount) + uint(sampleIndex);
         // GI 模式逐帧实时刷新，不做累积：关闭抖动避免闪烁
-        const vec2 jitter = giEnabled() ? vec2(0.5) : lowDiscrepancyJitter(uvec2(pixel), globalSample);
-        vec2 ndc = ((vec2(pixel) + jitter) / fc.resolution) * 2.0 - 1.0;
+        const vec2 jitter = giEnabled() ? vec2(0.5) : lowDiscrepancyJitter(uvec2(localPixel), globalSample);
+        vec2 ndc = ((vec2(localPixel) + jitter) / localResolution) * 2.0 - 1.0;
         ndc.y = -ndc.y;
 
-        const float aspect = fc.resolution.x / max(fc.resolution.y, 1.0);
+        const float aspect = localResolution.x / max(localResolution.y, 1.0);
         const float tanHalf = tan(fc.fov * 0.5);
         const vec3 rayDirection = normalize(fc.camForward.xyz + ndc.x * tanHalf * aspect * fc.camRight.xyz +
                                             ndc.y * tanHalf * fc.camUp.xyz);
@@ -132,9 +139,10 @@ void main()
         for (int bounce = 0; bounce < maxBounces; ++bounce)
         {
             const PathHit hit = tracePrimary(origin, direction);
+            const LiquidHit liquid = traceLiquid(origin, direction, hit.hit ? hit.t : 1e30);
 
             // 体积雾：沿主射线做等距单次散射积分，其余弹射只做透射衰减（间接雾贡献远小于直接可见雾）
-            const float surfaceDistance = hit.hit ? hit.t : fc.fogDistance;
+            const float surfaceDistance = liquid.hit ? liquid.t : (hit.hit ? hit.t : fc.fogDistance);
             const float sigmaT = fc.fogDensity;
             if (sigmaT > 1e-6)
             {
@@ -143,6 +151,16 @@ void main()
                     radiance += throughput * fogInscattering(origin, direction, surfaceDistance);
                 }
                 throughput *= exp(-sigmaT * surfaceDistance);
+            }
+
+            if (liquid.hit)
+            {
+                const LiquidShadeResult shade = shadeLiquid(liquid, origin, direction, throughput, bounce < 3);
+                radiance += shade.radiance;
+                throughput = shade.throughput;
+                origin = shade.origin;
+                direction = shade.direction;
+                continue;
             }
 
             if (!hit.hit)
@@ -183,6 +201,14 @@ void main()
 
             radiance += throughput * material.emissive.rgb;
 
+            if (cleanShadingEnabled())
+            {
+                // 确定性直接光照：去掉路径追踪噪点，只比较太阳阴影技术
+                radiance += throughput * cleanSurfaceRadiance(hitPosition, normal, direction, albedo, metallic,
+                                                              roughness, material.ior, isGlass);
+                break;
+            }
+
             if (!isGlass && metallic < 0.5 && bounce < int(fc.neeBounces))
             {
                 // 通过 fc.neeBounces 控制 NEE 层数；移动端默认仅主命中做 NEE
@@ -209,23 +235,30 @@ void main()
 
             if (isGlass)
             {
-                const float fresnel = fresnelDielectric(nDotV, material.ior);
+                // 负 IOR 表示薄壁玻璃：只在一侧界面折射，并把起点推过对面壁厚，
+                // 避免双壁烧杯一次穿越消耗 4 次弹射（视觉上仍保留壁厚轮廓）。
+                const float glassIor = abs(material.ior);
+                const bool thinGlass = material.ior < 0.0;
+                const float fresnel = fresnelDielectric(nDotV, glassIor);
                 vec3 nextDirection;
+                bool refracted = false;
                 if (rand() < fresnel)
                 {
                     nextDirection = reflect(direction, refractionNormal);
                 }
                 else
                 {
-                    const float eta = entering ? (1.0 / material.ior) : material.ior;
+                    const float eta = entering ? (1.0 / glassIor) : glassIor;
                     nextDirection = refract(direction, refractionNormal, eta);
+                    refracted = true;
                     if (dot(nextDirection, nextDirection) < 1e-6 || any(isnan(nextDirection)))
                     {
                         nextDirection = reflect(direction, refractionNormal);
+                        refracted = false;
                     }
                 }
                 direction = normalize(nextDirection);
-                origin = hitPosition + direction * 0.005;
+                origin = hitPosition + direction * ((thinGlass && refracted) ? 0.045 : 0.005);
             }
             else if (metallic > 0.5)
             {

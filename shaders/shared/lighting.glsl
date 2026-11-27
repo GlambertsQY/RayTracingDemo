@@ -1,6 +1,8 @@
 #ifndef RT_LIGHTING_GLSL
 #define RT_LIGHTING_GLSL
 
+#include "shared/shadow.glsl"
+
 // 解析光源采样（依赖调用方先定义 traceOcclusion，且已包含 common.glsl / volumetric.glsl）
 // 光源类型：0 = 矩形，1 = 球，2 = 聚光灯
 //   position.w = 类型
@@ -118,9 +120,11 @@ vec3 explicitLighting(vec3 hitPos, vec3 normal, vec3 diffuseAlbedo)
     const float sunCos = dot(normal, sunDirection);
     if (sunCos > 0.0 && fc.sunColor.w > 0.0)
     {
-        if (!traceOcclusion(hitPos + normal * 0.005, sunDirection, 1e30))
+        // 阴影可见性按当前像素的阴影技术计算（CSM / PCF / PCSS / 光追软硬阴影）
+        const float sunVisibility = sunShadowVisibility(hitPos, normal);
+        if (sunVisibility > 0.0)
         {
-            result += diffuseAlbedo * kInvPi * fc.sunColor.rgb * fc.sunColor.w * sunCos *
+            result += diffuseAlbedo * kInvPi * fc.sunColor.rgb * fc.sunColor.w * sunCos * sunVisibility *
                       fogTransmittance(fc.fogDistance);
         }
     }
@@ -145,6 +149,125 @@ vec3 explicitLighting(vec3 hitPos, vec3 normal, vec3 diffuseAlbedo)
     }
 
     return result;
+}
+
+// 确定性中心采样：用于“干净直接光”阴影对比模式（不引入随机噪声）
+LightSample sampleLightCenter(const GpuLight light, vec3 referencePos)
+{
+    LightSample ls;
+    ls.valid = false;
+    ls.distance = 0.0;
+    ls.distanceSquared = 1.0;
+    ls.geometryFactor = 0.0;
+    ls.toLight = vec3(0.0, 1.0, 0.0);
+
+    const int type = int(light.position.w + 0.5);
+    const vec3 point = light.position.xyz;
+    vec3 normal = vec3(0.0, 1.0, 0.0);
+    float area = 1.0;
+    bool pointLike = false;
+
+    if (type == 0)
+    {
+        normal = normalize(cross(light.u.xyz, light.v.xyz));
+        area = 4.0 * length(cross(light.u.xyz, light.v.xyz));
+    }
+    else if (type == 1)
+    {
+        // 球灯用投影面积近似，避免中心采样把亮度高估 4 倍
+        area = kPi * light.emission.w * light.emission.w;
+    }
+    else
+    {
+        pointLike = true;
+        normal = normalize(light.u.xyz);
+    }
+
+    vec3 toLight = point - referencePos;
+    const float distanceSquared = max(dot(toLight, toLight), 1e-6);
+    const float distance = sqrt(distanceSquared);
+    ls.toLight = toLight / distance;
+    ls.distance = distance;
+    ls.distanceSquared = distanceSquared;
+
+    if (pointLike)
+    {
+        const float cosAngle = dot(-ls.toLight, normal);
+        const float inner = max(light.u.w, light.v.w);
+        const float outer = min(light.u.w, light.v.w);
+        const float cone = inner >= 0.9999 ? 1.0 : smoothstep(outer, inner, cosAngle);
+        if (cone <= 0.0)
+        {
+            return ls;
+        }
+        ls.geometryFactor = cone;
+    }
+    else
+    {
+        const float lightCos = type == 0 ? abs(dot(normal, -ls.toLight)) : 1.0;
+        if (lightCos <= 0.0)
+        {
+            return ls;
+        }
+        ls.geometryFactor = lightCos * area;
+    }
+
+    ls.valid = true;
+    return ls;
+}
+
+// 所有解析光源的确定性直接光（不含太阳），返回 irradiance 项
+vec3 cleanDirectLighting(vec3 hitPos, vec3 normal)
+{
+    vec3 result = vec3(0.0);
+    const int lightCount = int(fc.lightCount);
+    for (int i = 0; i < lightCount; ++i)
+    {
+        const GpuLight light = gLights[i];
+        const LightSample ls = sampleLightCenter(light, hitPos);
+        const float surfaceCos = dot(normal, ls.toLight);
+        if (ls.valid && surfaceCos > 0.0 &&
+            !traceOcclusion(hitPos + normal * 0.005, ls.toLight, max(ls.distance - 0.01, 0.001)))
+        {
+            result += light.emission.rgb * surfaceCos * ls.geometryFactor / ls.distanceSquared *
+                      fogTransmittance(ls.distance);
+        }
+    }
+    return result;
+}
+
+// 干净直接光照着色：太阳可见性（阴影图 / 光追）+ 解析光源 + 天空环境 + 简单环境反射
+vec3 cleanSurfaceRadiance(vec3 hitPos, vec3 normal, vec3 rayDirection, vec3 albedo, float metallic,
+                          float roughness, float ior, bool isGlass)
+{
+    const vec3 view = -rayDirection;
+    // 玻璃在干净模式下无法追踪折射，用半透明白 + 环境反射近似，避免变成黑球
+    const vec3 diffuseAlbedo = isGlass ? albedo * 0.25 : albedo * (1.0 - metallic);
+
+    vec3 irradiance = cleanDirectLighting(hitPos, normal);
+    const vec3 sunDirection = normalize(fc.sunDir.xyz);
+    const float sunCos = max(dot(normal, sunDirection), 0.0);
+    if (sunCos > 0.0 && fc.sunColor.w > 0.0)
+    {
+        irradiance += fc.sunColor.rgb * fc.sunColor.w * sunCos * sunShadowVisibility(hitPos, normal) *
+                      fogTransmittance(fc.fogDistance);
+    }
+
+    // Lambert 直接光 + 天空半球环境光
+    vec3 color = diffuseAlbedo * (irradiance * kInvPi + skyGradient(normal));
+
+    const vec3 reflected = reflect(rayDirection, normal);
+    if (metallic > 0.5)
+    {
+        color += albedo * skyRadiance(reflected) * (0.35 + 0.65 * (1.0 - roughness));
+    }
+    else if (isGlass)
+    {
+        // 天空环境反射（Fresnel 边缘更亮），叠加半透明白形成玻璃质感
+        const float fresnel = fresnelDielectric(max(dot(normal, view), 1e-3), ior);
+        color += skyRadiance(reflected) * (0.25 + 0.75 * fresnel);
+    }
+    return color;
 }
 
 // 体积散射点的单次散射内光源采样（HG 相函数，无表面余弦项）

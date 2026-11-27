@@ -15,10 +15,11 @@
 - **材质系统**：metallic-roughness、法线贴图、Fresnel 玻璃、自发光、alpha mask
 - **动态漫反射 GI（DDGI 风格）**：八面体辐照度/深度探针，逐帧 `rayQuery` 更新 + 时域混合 + 深度可见性，实时响应移动太阳与物体；可随时与路径追踪模式对比
 - **动态场景**：TLAS refit 支持移动实例，`Dynamic GI Room` 场景自带公转球体与摆动太阳
+- **液体烧杯场景**：玻璃烧杯 + GPU PBF 液体粒子（空间哈希邻域、5 次压力投影迭代），粒子 SSBO 与光追着色器共享同一显存缓冲（**零拷贝**），路径追踪用解析球求交实时渲染液面；鼠标左键可倾斜/倾倒烧杯
 - **阴影射线**：使用 `rayQueryEXT`（`gl_RayFlagsOpaqueEXT`）做可见性测试，避免阴影 miss 着色器笔触
 - **逐帧累积**：RGBA16F 辐射度 + RGBA32F 累积缓冲，compute shader 累加，相机移动时自动重置
 - **降噪处理**：俄罗斯轮盘赌 + firefly clamp，ACES 色调映射 + gamma 校正
-- **五个场景**：程序化 ~500 实例波形阵列房间 / Sponza 室内 glTF 场景 / HDR 展示厅 / 阳光展厅 / 动态 GI 房间
+- **七个场景**：程序化 ~500 实例波形阵列房间 / Sponza 室内 glTF 场景 / HDR 展示厅 / 阳光展厅 / 动态 GI 房间 / 阴影实验室 / 液体烧杯
 - **RenderDoc 集成**：内置 In-Application API，可直接在程序内触发 `.rdc` 抓帧
 
 ## 渲染管线
@@ -28,7 +29,8 @@
 | 阶段 | 说明 |
 | --- | --- |
 | GI Probes（可选） | `ddgi_probe.comp` 逐探针追踪八面体方向射线，更新辐照度/深度图集（仅动态 GI 模式） |
-| Ray Tracing | `path_tracer.rgen` 发射主射线，命中后执行迭代弹射与 NEE；动态 GI 模式下改为直接光 + 探针辐照度 |
+| Liquid Sim（可选） | 烧杯场景：`liquid_predict.comp` 重力预测 + 空间哈希，`liquid_density.comp` / `liquid_relax.comp` 迭代 PBF 压力投影，`liquid_render_grid.comp` 构建光追哈希网格；粒子 SSBO 始终驻留显存，光追直接读取 |
+| Ray Tracing | `path_tracer.rgen` 发射主射线，命中后执行迭代弹射与 NEE；动态 GI 模式下改为直接光 + 探针辐照度；液体粒子在同一路径追踪循环中用解析球求交 |
 | Accumulate | `accumulate.comp` 把当前帧辐射度累加进历史缓冲；动态 GI 动画模式改为指数时域混合 |
 | Tonemap | `tonemap.frag` 采样累积结果，ACES 映射后输出到交换链 |
 | UI | ImGui 覆盖层在同一个 render pass 内绘制 |
@@ -44,6 +46,22 @@
 | 8 | 纹理数组（128 层） |
 | 9 / 10 | Radiance (RGBA16F) / Accumulation (RGBA32F) storage image |
 | 15 / 16 | 探针辐照度 / 深度图集 (RGBA16F) |
+| 19 / 20 / 21 | 液体粒子 / 渲染哈希头 / 渲染哈希链 SSBO（仿真 compute 写入，光追直接读取） |
+| 22 | LiquidConstants (UBO) |
+
+## 液体烧杯（GPU 粒子 + 零拷贝 + 光追）
+
+![液体烧杯](docs/images/beaker.png)
+
+`--scene beaker` 打开桌面烧杯场景：
+
+- **物理仿真**：约 1.3 万粒子在 compute shader 中做 PBF 流体求解（重力预测 → 空间哈希邻域 → 密度/λ → 压力投影 ×5 迭代 ×2 子步），粒子与烧杯内壁、杯底和桌面碰撞；倾斜烧杯会真实泼洒。
+- **显存零拷贝**：粒子、仿真哈希、渲染哈希全部是 `VMA_MEMORY_USAGE_GPU_ONLY` 的 SSBO；仿真 compute 写入后，路径追踪在**同一个 `VkBuffer`** 上读取，运行期没有任何 CPU 回读或 staging 拷贝。
+- **实时光追**：液体粒子不在 TLAS 中，而是在 `path_tracer.rgen` / `path_tracer.comp` 的每个弹射里对渲染哈希网格做 3D DDA + 解析球求交，再与玻璃/场景的最近命中比较；RT pipeline 与 ray query compute 两种后端共用一致的液体着色。
+- **交互**：左键拖拽倾斜/旋转烧杯（倒液），右键拖拽环绕相机，滚轮缩放；UI 提供自动倾斜演示、暂停仿真与复位。
+- 典型性能：RTX 5070、1280×720、1 spp、5 跳约 30–45 FPS（同时运行 20 次 PBF dispatch）。
+
+实现细节（缓冲布局、PBF 参数、零拷贝数据流、性能与调试方法）见 [docs/liquid_beaker.md](docs/liquid_beaker.md)。
 
 ## 依赖
 
@@ -119,7 +137,7 @@ build\Release\RayTracingDemo.exe --scene sponza --width 1600 --height 900
 
 | 参数 | 说明 |
 | --- | --- |
-| `--scene <procedural\|sponza\|showcase\|gallery\|gi>` | 选择场景，默认 `procedural`；`gi` 为动态漫反射 GI 演示 |
+| `--scene <procedural\|sponza\|showcase\|gallery\|gi\|shadows\|beaker>` | 选择场景，默认 `procedural`；`beaker`（别名 `liquid`）为液体烧杯演示 |
 | `--width <n>` / `--height <n>` | 初始窗口尺寸 |
 | `--frames <n>` | 渲染指定帧数后自动退出（配合截图/抓帧使用） |
 | `--screenshot <path>` | 退出前保存当前帧 PNG |
@@ -127,7 +145,7 @@ build\Release\RayTracingDemo.exe --scene sponza --width 1600 --height 900
 
 Windows 调试时设置环境变量 `RTDEMO_COMPUTE=1` 可强制使用 ray query compute 后端，用于对比两种渲染路径。
 
-操作：`左键` 轨道旋转、`右键` 平移、`滚轮` 缩放、`F1` 显示/隐藏 UI。UI 面板可实时调整弹射次数、每帧采样数、渲染缩放、曝光、太阳方位/高度、环境光强度、firefly clamp 等。动态 GI 面板可切换路径追踪 / 探针 GI、调整探针分辨率/时域混合/遮蔽强度，并开关太阳与物体动画。
+操作：`左键` 轨道旋转、`右键` 平移、`滚轮` 缩放、`F1` 显示/隐藏 UI。UI 面板可实时调整弹射次数、每帧采样数、渲染缩放、曝光、太阳方位/高度、环境光强度、firefly clamp 等。动态 GI 面板可切换路径追踪 / 探针 GI、调整探针分辨率/时域混合/遮蔽强度，并开关太阳与物体动画。液体烧杯场景中 `左键` 改为倾斜/旋转烧杯，`右键` 为相机环绕，UI 可开关自动倾斜、暂停仿真与复位液体。
 
 Android 运行：
 
@@ -154,6 +172,8 @@ Android 性能（骁龙 8 Elite Gen 5 / Adreno 840 实测，1304×600 渲染）�
 
 - 累积渲染在低采样数下仍有轻微噪点，需要多帧收敛
 - 阴影射线使用 `rayQuery` 并标记为 opaque，alpha mask 材质在阴影中按不透明处理
+- 液体为粒子近似：深水柱在有限迭代下会轻微压缩，液面保留颗粒感；玻璃在阴影射线中按不透明处理，液体体积主要由环境光与杯口直射光照明，未实现焦散
+- 烧杯材质使用负 IOR 标记薄玻璃，一次界面折射后跨过壁厚，避免双壁烧杯一次穿越消耗 4 次弹射
 - Android compute 路径的主射线同样按不透明处理，alpha mask 仅影响材质外观
 - Android 默认使用 `compute + VK_KHR_ray_query` 后端；设备不支持 ray query 时无法运行
 - Android 不支持 RenderDoc 抓帧与命令行截图，验证时使用 `adb exec-out screencap`

@@ -126,6 +126,101 @@ Mesh makeTorus(int majorSegments, int minorSegments, float majorRadius, float mi
     return mesh;
 }
 
+// 薄壁玻璃烧杯：外壁 + 内壁 + 底面 + 杯口环形壁，内外法线朝向相反，
+// 光追玻璃着色依赖这些法线判断进入/离开玻璃界面。
+Mesh makeBeaker(float outerRadius, float innerRadius, float height, float bottomThickness, int segments)
+{
+    Mesh mesh;
+    const float twoPi = 2.0f * kPi;
+
+    auto addWall = [&](float radius, float y0, float y1, float normalSign) {
+        const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
+        for (int i = 0; i <= segments; ++i)
+        {
+            const float u = static_cast<float>(i) / static_cast<float>(segments);
+            const float phi = u * twoPi;
+            const float c = std::cos(phi);
+            const float s = std::sin(phi);
+            const glm::vec3 n(c * normalSign, 0.0f, s * normalSign);
+            const glm::vec4 tangent(-s, 0.0f, c, 1.0f);
+            mesh.vertices.push_back({glm::vec3(c * radius, y0, s * radius), n, {u, 0.0f}, tangent});
+            mesh.vertices.push_back({glm::vec3(c * radius, y1, s * radius), n, {u, 1.0f}, tangent});
+        }
+        for (int i = 0; i < segments; ++i)
+        {
+            const uint32_t a = base + static_cast<uint32_t>(i) * 2u;
+            const uint32_t b = a + 1u;
+            const uint32_t c = a + 2u;
+            const uint32_t d = a + 3u;
+            mesh.indices.insert(mesh.indices.end(), {a, b, c, b, d, c});
+        }
+    };
+
+    auto addDisc = [&](float radius, float y, float normalSign) {
+        const uint32_t center = static_cast<uint32_t>(mesh.vertices.size());
+        const glm::vec3 n(0.0f, normalSign, 0.0f);
+        mesh.vertices.push_back({glm::vec3(0.0f, y, 0.0f), n, {0.5f, 0.5f}, glm::vec4(1, 0, 0, 1)});
+        for (int i = 0; i <= segments; ++i)
+        {
+            const float u = static_cast<float>(i) / static_cast<float>(segments);
+            const float phi = u * twoPi;
+            const float c = std::cos(phi);
+            const float s = std::sin(phi);
+            mesh.vertices.push_back(
+                {glm::vec3(c * radius, y, s * radius), n, {c * 0.5f + 0.5f, s * 0.5f + 0.5f}, glm::vec4(1, 0, 0, 1)});
+        }
+        for (int i = 0; i < segments; ++i)
+        {
+            const uint32_t a = center + 1u + static_cast<uint32_t>(i);
+            const uint32_t b = a + 1u;
+            if (normalSign > 0.0f)
+            {
+                mesh.indices.insert(mesh.indices.end(), {center, a, b});
+            }
+            else
+            {
+                mesh.indices.insert(mesh.indices.end(), {center, b, a});
+            }
+        }
+    };
+
+    auto addRing = [&](float r0, float r1, float y, float normalSign) {
+        const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
+        const glm::vec3 n(0.0f, normalSign, 0.0f);
+        for (int i = 0; i <= segments; ++i)
+        {
+            const float u = static_cast<float>(i) / static_cast<float>(segments);
+            const float phi = u * twoPi;
+            const float c = std::cos(phi);
+            const float s = std::sin(phi);
+            mesh.vertices.push_back({glm::vec3(c * r0, y, s * r0), n, {u, 0.0f}, glm::vec4(1, 0, 0, 1)});
+            mesh.vertices.push_back({glm::vec3(c * r1, y, s * r1), n, {u, 1.0f}, glm::vec4(1, 0, 0, 1)});
+        }
+        for (int i = 0; i < segments; ++i)
+        {
+            const uint32_t a = base + static_cast<uint32_t>(i) * 2u;
+            const uint32_t b = a + 1u;
+            const uint32_t c = a + 2u;
+            const uint32_t d = a + 3u;
+            if (normalSign > 0.0f)
+            {
+                mesh.indices.insert(mesh.indices.end(), {a, c, b, b, c, d});
+            }
+            else
+            {
+                mesh.indices.insert(mesh.indices.end(), {a, b, c, b, d, c});
+            }
+        }
+    };
+
+    addWall(outerRadius, 0.0f, height, 1.0f);                 // 外壁，法线朝外
+    addWall(innerRadius, bottomThickness, height, -1.0f);     // 内壁，法线朝向杯腔
+    addDisc(outerRadius, 0.0f, -1.0f);                        // 杯底外表面
+    addDisc(innerRadius, bottomThickness, 1.0f);              // 杯底内表面
+    addRing(innerRadius, outerRadius, height, 1.0f);          // 杯口壁厚
+    return mesh;
+}
+
 void finalizeTangents(Mesh& mesh)
 {
     for (auto& v : mesh.vertices)
@@ -721,6 +816,99 @@ Scene buildSunlitGalleryScene()
     return scene;
 }
 
+// 液体烧杯演示场景：桌面 + 玻璃烧杯 + 软光箱，烧杯内部由 GPU 粒子仿真填充。
+// 场景本身只提供静态几何与灯光；液体粒子由 LiquidSim 每帧写入零拷贝 SSBO。
+Scene buildLiquidScene()
+{
+    Scene scene;
+
+    auto addMaterial = [&](const glm::vec3& color, float roughness, float metallic = 0.0f,
+                           float transmission = 0.0f, float ior = 1.5f) {
+        const int index = static_cast<int>(scene.materials.size());
+        scene.materials.push_back(makeMaterial(color, roughness, metallic, transmission, ior));
+        return index;
+    };
+    auto addEmissiveMaterial = [&](const glm::vec3& emission) {
+        Material material = makeMaterial({0.0f, 0.0f, 0.0f}, 1.0f);
+        material.emissive = emission;
+        const int index = static_cast<int>(scene.materials.size());
+        scene.materials.push_back(material);
+        return index;
+    };
+
+    // 负 IOR：薄壁玻璃标记（着色器一次界面折射 + 跨过壁厚），避免双壁烧杯消耗 4 次弹射
+    const int matGlass = addMaterial({0.93f, 0.98f, 1.0f}, 0.02f, 0.0f, 1.0f, -1.45f);
+    const int matTable = addMaterial({0.16f, 0.09f, 0.055f}, 0.32f);
+    const int matFloor = addMaterial({0.20f, 0.20f, 0.21f}, 0.62f);
+    const int matWall = addMaterial({0.30f, 0.28f, 0.26f}, 0.80f);
+    const int matMetal = addMaterial({0.95f, 0.94f, 0.92f}, 0.10f, 1.0f);
+    const int matRed = addMaterial({0.62f, 0.10f, 0.08f}, 0.42f);
+    const int matSoftbox = addEmissiveMaterial({7.0f, 6.9f, 6.7f});
+
+    // --- 网格
+    const int boxMesh = static_cast<int>(scene.meshes.size());
+    scene.meshes.push_back(makeBox());
+    const int sphereMesh = static_cast<int>(scene.meshes.size());
+    scene.meshes.push_back(makeSphere(48, 24));
+    const int beakerMesh = static_cast<int>(scene.meshes.size());
+    scene.meshes.push_back(makeBeaker(0.40f, 0.365f, 1.10f, 0.035f, 96));
+    for (auto& mesh : scene.meshes)
+    {
+        finalizeTangents(mesh);
+    }
+
+    auto addInstance = [&](const glm::mat4& transform, int meshIndex, int materialIndex) {
+        Instance inst;
+        inst.transform = transform;
+        inst.mesh = meshIndex;
+        inst.material = materialIndex;
+        scene.instances.push_back(inst);
+        return static_cast<int>(scene.instances.size()) - 1;
+    };
+
+    // --- 地面 / 桌面 / 背景墙
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -1.0f, 0.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(9.0f, 0.1f, 9.0f)),
+                boxMesh, matFloor);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.065f, 0.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(3.6f, 0.13f, 3.4f)),
+                boxMesh, matTable);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 1.7f, -3.1f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(9.0f, 5.4f, 0.12f)),
+                boxMesh, matWall);
+
+    // --- 桌面陈设：金属球与红色方块为玻璃/水面提供映照
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-1.15f, 0.22f, -0.42f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(0.44f)),
+                sphereMesh, matMetal);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(1.10f, 0.18f, -0.62f)) *
+                    glm::rotate(glm::mat4(1.0f), glm::radians(18.0f), glm::vec3(0.0f, 1.0f, 0.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(0.36f, 0.36f, 0.36f)),
+                boxMesh, matRed);
+
+    // --- 玻璃烧杯（应用每帧更新其变换，用于鼠标倾斜/倒液）
+    const int beakerInstance =
+        addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 0.0f)), beakerMesh, matGlass);
+    scene.beakerInstance = beakerInstance;
+
+    // --- 顶部柔光箱
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 2.42f, -0.10f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(1.0f, 0.035f, 1.0f)),
+                boxMesh, matSoftbox);
+
+    // --- 解析光源：朝下的矩形柔光箱
+    Light softbox;
+    softbox.type = 0;
+    softbox.position = glm::vec3(0.0f, 2.38f, -0.10f);
+    softbox.emission = glm::vec3(6.0f, 5.9f, 5.6f);
+    softbox.u = glm::vec3(0.5f, 0.0f, 0.0f);
+    softbox.v = glm::vec3(0.0f, 0.0f, 0.5f);
+    scene.lights.push_back(softbox);
+
+    scene.computeBounds();
+    return scene;
+}
+
 // 动态漫反射 GI 演示场景：彩色 Cornell 风格房间 + 可移动球体，用于展示探针 GI 的实时响应
 Scene buildGiScene()
 {
@@ -813,6 +1001,201 @@ Scene buildGiScene()
     ceilingLight.u = glm::vec3(1.5f, 0.0f, 0.0f);
     ceilingLight.v = glm::vec3(0.0f, 0.0f, 1.5f);
     scene.lights.push_back(ceilingLight);
+
+    scene.computeBounds();
+    return scene;
+}
+
+// 阴影技术演示场：露天广场 + 柱廊 + 顶部格栅，低角度阳光投下长影与条纹影，
+// 物体与太阳都可以动起来，用于对比 CSM / PCF / PCSS / 光追阴影
+Scene buildShadowLabScene()
+{
+    Scene scene;
+
+    auto addMaterial = [&](const glm::vec3& color, float roughness, float metallic = 0.0f,
+                           float transmission = 0.0f) {
+        const int index = static_cast<int>(scene.materials.size());
+        scene.materials.push_back(makeMaterial(color, roughness, metallic, transmission));
+        return index;
+    };
+    auto addEmissiveMaterial = [&](const glm::vec3& emission) {
+        Material material = makeMaterial({0.0f, 0.0f, 0.0f}, 1.0f);
+        material.emissive = emission;
+        const int index = static_cast<int>(scene.materials.size());
+        scene.materials.push_back(material);
+        return index;
+    };
+
+    const int matFloor = addMaterial({0.34f, 0.32f, 0.29f}, 0.46f, 0.06f);
+    const int matStone = addMaterial({0.44f, 0.42f, 0.38f}, 0.70f);
+    const int matWall = addMaterial({0.52f, 0.50f, 0.46f}, 0.84f);
+    const int matPillar = addMaterial({0.55f, 0.20f, 0.12f}, 0.58f);
+    const int matPole = addMaterial({0.06f, 0.06f, 0.065f}, 0.72f);
+    const int matWhite = addMaterial({0.90f, 0.90f, 0.88f}, 0.30f);
+    const int matMetal = addMaterial({0.94f, 0.95f, 0.97f}, 0.08f, 1.0f);
+    const int matCopper = addMaterial({0.95f, 0.55f, 0.32f}, 0.16f, 1.0f);
+    const int matGlass = addMaterial({1.0f, 1.0f, 1.0f}, 0.0f, 0.0f, 1.0f);
+    const int matDark = addMaterial({0.07f, 0.07f, 0.08f}, 0.55f);
+    const int matWarmBar = addEmissiveMaterial({7.0f, 4.0f, 1.6f});
+    const int matCoolBar = addEmissiveMaterial({1.6f, 4.6f, 9.0f});
+    const int matHdrBar = addEmissiveMaterial({30.0f, 30.0f, 30.0f});
+
+    Material orbMaterial = makeMaterial({0.85f, 0.42f, 0.12f}, 0.35f);
+    orbMaterial.emissive = glm::vec3(2.4f, 0.85f, 0.18f);
+    const int matOrb = static_cast<int>(scene.materials.size());
+    scene.materials.push_back(orbMaterial);
+
+    // --- 网格
+    const int boxMesh = static_cast<int>(scene.meshes.size());
+    scene.meshes.push_back(makeBox());
+    const int sphereMesh = static_cast<int>(scene.meshes.size());
+    scene.meshes.push_back(makeSphere(48, 24));
+    const int torusMesh = static_cast<int>(scene.meshes.size());
+    scene.meshes.push_back(makeTorus(48, 24, 0.35f, 0.14f));
+    for (auto& mesh : scene.meshes)
+    {
+        finalizeTangents(mesh);
+    }
+
+    auto addInstance = [&](const glm::mat4& transform, int meshIndex, int materialIndex) {
+        Instance inst;
+        inst.transform = transform;
+        inst.mesh = meshIndex;
+        inst.material = materialIndex;
+        scene.instances.push_back(inst);
+        return static_cast<int>(scene.instances.size()) - 1;
+    };
+
+    // --- 广场地面 46 x 36（z: -22 ~ +14）与后墙
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0, -0.05f, -4.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(46.0f, 0.1f, 36.0f)),
+                boxMesh, matFloor);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0, 4.5f, -22.05f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(46.0f, 9.0f, 0.1f)),
+                boxMesh, matWall);
+
+    // --- 顶部格栅：非等距横梁，投下条纹阴影，检验级联分辨率与 PCF 质量
+    for (int i = 0; i < 9; ++i)
+    {
+        const float z = -14.0f + 1.9f * static_cast<float>(i);
+        addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 8.0f, z)) *
+                        glm::scale(glm::mat4(1.0f), glm::vec3(16.0f, 0.24f, 0.55f)),
+                    boxMesh, matStone);
+    }
+    for (float x : {-8.2f, 8.2f})
+    {
+        for (float z : {-14.0f, 2.0f})
+        {
+            addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(x, 4.0f, z)) *
+                            glm::scale(glm::mat4(1.0f), glm::vec3(0.5f, 8.0f, 0.5f)),
+                        boxMesh, matStone);
+        }
+    }
+
+    // --- 柱廊：阳光穿过柱间，在地面拉开长影
+    const float pillarX[5] = {-8.0f, -4.0f, 0.0f, 4.0f, 8.0f};
+    for (float x : pillarX)
+    {
+        addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(x, 3.5f, -4.0f)) *
+                        glm::scale(glm::mat4(1.0f), glm::vec3(0.7f, 7.0f, 0.7f)),
+                    boxMesh, matPillar);
+    }
+
+    // --- 展示台与球体（不同材质对阴影边界的影响）
+    const float displayX[3] = {-3.0f, 0.0f, 3.0f};
+    for (float x : displayX)
+    {
+        addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(x, 0.5f, 6.0f)) *
+                        glm::scale(glm::mat4(1.0f), glm::vec3(1.6f, 1.0f, 1.6f)),
+                    boxMesh, matWhite);
+    }
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-3.0f, 2.0f, 6.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(1.7f)),
+                sphereMesh, matWhite);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 2.0f, 6.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(1.7f)),
+                sphereMesh, matMetal);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(3.0f, 2.0f, 6.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(1.7f)),
+                sphereMesh, matGlass);
+
+    // --- 高频阴影测试栅栏：细密竖条让 CSM 分辨率、PCF 模糊半径、
+    //     PCSS / 光追半影的差异在同一画面里直接可见
+    const float combZ = 3.0f;
+    const int combSlatCount = 21;
+    for (int i = 0; i < combSlatCount; ++i)
+    {
+        const float x = 2.5f + 0.35f * static_cast<float>(i);
+        addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(x, 2.75f, combZ)) *
+                        glm::scale(glm::mat4(1.0f), glm::vec3(0.05f, 3.3f, 0.05f)),
+                    boxMesh, matPole);
+    }
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(6.0f, 1.08f, combZ)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(8.3f, 0.08f, 0.08f)),
+                boxMesh, matPole);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(6.0f, 4.42f, combZ)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(8.3f, 0.08f, 0.08f)),
+                boxMesh, matPole);
+    for (float x : {2.1f, 9.9f})
+    {
+        addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(x, 2.2f, combZ)) *
+                        glm::scale(glm::mat4(1.0f), glm::vec3(0.1f, 4.4f, 0.1f)),
+                    boxMesh, matPole);
+    }
+
+    // --- 落地球：接触点阴影锐利、远离接触点半影渐宽（PCSS / RT 软影的接触硬化）
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-3.0f, 0.7f, 9.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(1.4f)),
+                sphereMesh, matWhite);
+
+    // --- 长凳与铜环：大块遮挡体，便于观察阴影边缘
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-16.5f, 0.35f, -2.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(3.4f, 0.7f, 1.0f)),
+                boxMesh, matDark);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-16.5f, 1.15f, -2.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(0.9f)),
+                torusMesh, matCopper);
+
+    // --- 后墙发光灯带与 HDR 高亮条：保留真实高动态范围内容
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-6.0f, 4.6f, -21.9f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(5.0f, 0.24f, 0.06f)),
+                boxMesh, matWarmBar);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(6.0f, 4.6f, -21.9f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(5.0f, 0.24f, 0.06f)),
+                boxMesh, matCoolBar);
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 6.6f, -21.9f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(3.2f, 0.18f, 0.06f)),
+                boxMesh, matHdrBar);
+
+    // --- 绕中心公转的实体球：动态阴影主角（由应用每帧更新变换）
+    const int dynamicInstance = addInstance(
+        glm::translate(glm::mat4(1.0f), glm::vec3(2.4f, 1.2f, 0.0f)) * glm::scale(glm::mat4(1.0f), glm::vec3(1.7f)),
+        sphereMesh, matOrb);
+    scene.dynamicInstance = dynamicInstance;
+
+    // --- 解析光源：与后墙灯带对应，强度保持低于太阳，避免压过阴影对比
+    Light warmBar;
+    warmBar.type = 0;
+    warmBar.position = glm::vec3(-6.0f, 4.6f, -21.8f);
+    warmBar.emission = glm::vec3(3.2f, 1.9f, 0.85f);
+    warmBar.u = glm::vec3(2.5f, 0.0f, 0.0f);
+    warmBar.v = glm::vec3(0.0f, 0.12f, 0.0f);
+    scene.lights.push_back(warmBar);
+
+    Light coolBar;
+    coolBar.type = 0;
+    coolBar.position = glm::vec3(6.0f, 4.6f, -21.8f);
+    coolBar.emission = glm::vec3(0.8f, 2.2f, 4.2f);
+    coolBar.u = glm::vec3(2.5f, 0.0f, 0.0f);
+    coolBar.v = glm::vec3(0.0f, 0.12f, 0.0f);
+    scene.lights.push_back(coolBar);
+
+    Light fillBall;
+    fillBall.type = 1;
+    fillBall.position = glm::vec3(0.0f, 7.6f, 8.0f);
+    fillBall.emission = glm::vec3(0.9f, 0.85f, 0.8f);
+    fillBall.radius = 0.35f;
+    scene.lights.push_back(fillBall);
 
     scene.computeBounds();
     return scene;

@@ -72,6 +72,7 @@ struct Scene
     glm::vec3 boundsMin{0.0f};
     glm::vec3 boundsMax{0.0f};
     int dynamicInstance = -1;      // 可动画实例（GI 演示场景使用，-1 表示无）
+    int beakerInstance = -1;       // 烧杯场景中可倾斜的玻璃烧杯实例（-1 表示无）
 
     void computeBounds();
     glm::vec3 center() const { return (boundsMin + boundsMax) * 0.5f; }
@@ -82,3 +83,5 @@ Scene buildProceduralScene();
 Scene buildShowcaseScene();
 Scene buildSunlitGalleryScene();
 Scene buildGiScene();
+Scene buildShadowLabScene();
+Scene buildLiquidScene();

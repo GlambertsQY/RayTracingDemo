@@ -32,10 +32,30 @@ int main(int argc, char** argv)
             {
                 options.scene = 4;
             }
+            else if (value == "shadows")
+            {
+                options.scene = 5;
+            }
+            else if (value == "beaker" || value == "liquid")
+            {
+                options.scene = 6;
+            }
             else
             {
                 options.scene = 0;
             }
+        }
+        else if (arg == "--animate" && i + 1 < argc)
+        {
+            options.animate = std::atoi(argv[++i]);
+        }
+        else if (arg == "--shadow" && i + 1 < argc)
+        {
+            options.shadowTechnique = std::atoi(argv[++i]);
+        }
+        else if (arg == "--compare" && i + 1 < argc)
+        {
+            options.shadowCompare = std::atoi(argv[++i]);
         }
         else if (arg == "--width" && i + 1 < argc)
         {

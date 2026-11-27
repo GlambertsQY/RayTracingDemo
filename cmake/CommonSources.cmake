@@ -11,5 +11,7 @@ set(RTDEMO_COMMON_SOURCES
   ${RTDEMO_ROOT}/src/render/GpuScene.cpp
   ${RTDEMO_ROOT}/src/render/AccelerationStructure.cpp
   ${RTDEMO_ROOT}/src/render/RayTracer.cpp
+  ${RTDEMO_ROOT}/src/render/ShadowMap.cpp
+  ${RTDEMO_ROOT}/src/sim/LiquidSim.cpp
   ${RTDEMO_ROOT}/src/ui/ImGuiLayer.cpp
 )

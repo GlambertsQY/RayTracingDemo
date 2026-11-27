@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_scalar_block_layout : require
+
+#include "shared/liquid_types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// 双缓冲：A 为本子步输入（上一子步结果），B 为预测位置输出
+layout(scalar, set = 0, binding = 0) readonly buffer ParticlesIn { LiquidParticle gParticlesIn[]; };
+layout(scalar, set = 0, binding = 1) writeonly buffer ParticlesOut { LiquidParticle gParticlesOut[]; };
+layout(set = 0, binding = 2) buffer SimHeads { uint gSimHeads[]; };
+layout(set = 0, binding = 3) writeonly buffer SimNext { uint gSimNext[]; };
+layout(scalar, set = 0, binding = 6) uniform LiquidConstantsBlock { LiquidConstants lc; };
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= lc.counts.x)
+    {
+        return;
+    }
+
+    LiquidParticle particle = gParticlesIn[index];
+    if (particle.position.w < 0.5)
+    {
+        gParticlesOut[index] = particle;
+        return;
+    }
+
+    const float dt = lc.simParams.x;
+    vec3 position = particle.position.xyz;
+    vec3 velocity = particle.velocity.xyz;
+
+    velocity += lc.gravity.xyz * dt;
+    velocity *= lc.simParams.z;
+    const float speed = length(velocity);
+    if (speed > 14.0)
+    {
+        velocity *= 14.0 / speed;
+    }
+
+    position += velocity * dt;
+    // 世界范围安全网：防止 NaN/极端速度把粒子甩出哈希网格
+    const vec3 minBound = lc.boundsMin.xyz + vec3(lc.beakerShape.w);
+    const vec3 maxBound = lc.boundsMax.xyz - vec3(lc.beakerShape.w);
+    position = clamp(position, minBound, maxBound);
+
+    gParticlesOut[index] = LiquidParticle(vec4(position, 1.0), vec4(velocity, 0.0));
+
+    // 以粒子中心所在单元建立仿真邻域哈希链
+    const ivec3 cell = liquidCell(position, lc.boundsMin.xyz, lc.simParams.y);
+    const uint bucket = liquidHash(cell) & lc.counts.y;
+    const uint previous = atomicExchange(gSimHeads[bucket], index);
+    gSimNext[index] = previous;
+}
