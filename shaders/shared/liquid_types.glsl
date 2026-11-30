@@ -11,12 +11,14 @@ struct LiquidConstants
     vec4  beakerShape;   // x = 内半径, y = 内底高度, z = 杯口高度, w = 粒子半径
     vec4  simParams;     // x = 子步 dt, y = 邻域半径 h, z = 阻尼, w = 恢复系数
     vec4  gravity;       // xyz = 重力, w = 桌面高度
-    vec4  boundsMin;     // xyz = 哈希网格 AABB 最小点, w = 单元尺寸
-    vec4  boundsMax;     // xyz = 哈希网格 AABB 最大点, w = 哈希掩码
-    uvec4 counts;        // x = 容量, y = 仿真哈希掩码, z = 渲染哈希掩码, w = 活跃粒子数
-    vec4  waterColor;    // rgb = 水体反照率, w = 静止密度
-    vec4  waterParams;   // x = IOR, y = 粘性, z = 位置修正, w = 渲染半径
+    vec4  boundsMin;     // xyz = 仿真边界最小点, w = 仿真哈希单元尺寸
+    vec4  boundsMax;     // xyz = 仿真边界最大点, w = 仿真哈希掩码
+    uvec4 counts;        // x = 容量, y = 仿真哈希掩码, z = 保留, w = 活跃粒子数
+    vec4  waterColor;    // rgb = 清水透射色调, w = 静止密度
+    vec4  waterParams;   // x = IOR, y = 粘性, z = 吸收系数
     uvec4 runtime;       // x = 当前求解缓冲（0 = A, 1 = B）
+    vec4  surfaceMin;    // xz = 高度场世界最小点, w = 水面高度阈值
+    vec4  surfaceMax;    // xz = 高度场世界最大点, y = 步进高度上限, w = 1/分辨率
 };
 
 struct LiquidParticle

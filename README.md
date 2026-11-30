@@ -15,7 +15,7 @@
 - **材质系统**：metallic-roughness、法线贴图、Fresnel 玻璃、自发光、alpha mask
 - **动态漫反射 GI（DDGI 风格）**：八面体辐照度/深度探针，逐帧 `rayQuery` 更新 + 时域混合 + 深度可见性，实时响应移动太阳与物体；可随时与路径追踪模式对比
 - **动态场景**：TLAS refit 支持移动实例，`Dynamic GI Room` 场景自带公转球体与摆动太阳
-- **液体烧杯场景**：玻璃烧杯 + GPU PBF 液体粒子（空间哈希邻域、5 次压力投影迭代），粒子 SSBO 与光追着色器共享同一显存缓冲（**零拷贝**），路径追踪用解析球求交实时渲染液面；鼠标左键可倾斜/倾倒烧杯
+- **液体烧杯场景**：玻璃烧杯 + GPU PBF 液体粒子（空间哈希邻域、7 次压力投影迭代），GPU 归约出液面高度并写入 1×1 纹理，路径追踪采样同一张纹理做解析平面求交，实现清水的水面反射与折射；仿真与渲染共享同一块显存（**零拷贝**）；鼠标左键可倾斜/倾倒烧杯
 - **阴影射线**：使用 `rayQueryEXT`（`gl_RayFlagsOpaqueEXT`）做可见性测试，避免阴影 miss 着色器笔触
 - **逐帧累积**：RGBA16F 辐射度 + RGBA32F 累积缓冲，compute shader 累加，相机移动时自动重置
 - **降噪处理**：俄罗斯轮盘赌 + firefly clamp，ACES 色调映射 + gamma 校正
@@ -29,8 +29,8 @@
 | 阶段 | 说明 |
 | --- | --- |
 | GI Probes（可选） | `ddgi_probe.comp` 逐探针追踪八面体方向射线，更新辐照度/深度图集（仅动态 GI 模式） |
-| Liquid Sim（可选） | 烧杯场景：`liquid_predict.comp` 重力预测 + 空间哈希，`liquid_density.comp` / `liquid_relax.comp` 迭代 PBF 压力投影，`liquid_render_grid.comp` 构建光追哈希网格；粒子 SSBO 始终驻留显存，光追直接读取 |
-| Ray Tracing | `path_tracer.rgen` 发射主射线，命中后执行迭代弹射与 NEE；动态 GI 模式下改为直接光 + 探针辐照度；液体粒子在同一路径追踪循环中用解析球求交 |
+| Liquid Sim（可选） | 烧杯场景：`liquid_predict.comp` 重力预测 + 空间哈希，`liquid_density.comp` / `liquid_relax.comp` 迭代 PBF 压力投影，`liquid_heightfield.comp` 原子归约液面高度，`liquid_surface.comp` 输出 1×1 高度纹理；粒子 SSBO 始终驻留显存，光追直接读取 |
+| Ray Tracing | `path_tracer.rgen` 发射主射线，命中后执行迭代弹射与 NEE；动态 GI 模式下改为直接光 + 探针辐照度；液面用解析水平面求交，做 Fresnel 反射与折射 |
 | Accumulate | `accumulate.comp` 把当前帧辐射度累加进历史缓冲；动态 GI 动画模式改为指数时域混合 |
 | Tonemap | `tonemap.frag` 采样累积结果，ACES 映射后输出到交换链 |
 | UI | ImGui 覆盖层在同一个 render pass 内绘制 |
@@ -46,7 +46,7 @@
 | 8 | 纹理数组（128 层） |
 | 9 / 10 | Radiance (RGBA16F) / Accumulation (RGBA32F) storage image |
 | 15 / 16 | 探针辐照度 / 深度图集 (RGBA16F) |
-| 19 / 20 / 21 | 液体粒子 / 渲染哈希头 / 渲染哈希链 SSBO（仿真 compute 写入，光追直接读取） |
+| 19 | 液面高度纹理（1×1 R32_SFLOAT，仿真 compute 写入，光追直接采样） |
 | 22 | LiquidConstants (UBO) |
 
 ## 液体烧杯（GPU 粒子 + 零拷贝 + 光追）
@@ -55,11 +55,11 @@
 
 `--scene beaker` 打开桌面烧杯场景：
 
-- **物理仿真**：约 1.3 万粒子在 compute shader 中做 PBF 流体求解（重力预测 → 空间哈希邻域 → 密度/λ → 压力投影 ×5 迭代 ×2 子步），粒子与烧杯内壁、杯底和桌面碰撞；倾斜烧杯会真实泼洒。
-- **显存零拷贝**：粒子、仿真哈希、渲染哈希全部是 `VMA_MEMORY_USAGE_GPU_ONLY` 的 SSBO；仿真 compute 写入后，路径追踪在**同一个 `VkBuffer`** 上读取，运行期没有任何 CPU 回读或 staging 拷贝。
-- **实时光追**：液体粒子不在 TLAS 中，而是在 `path_tracer.rgen` / `path_tracer.comp` 的每个弹射里对渲染哈希网格做 3D DDA + 解析球求交，再与玻璃/场景的最近命中比较；RT pipeline 与 ray query compute 两种后端共用一致的液体着色。
+- **物理仿真**：约 1.46 万粒子在 compute shader 中做 PBF 流体求解（重力预测 → 空间哈希邻域 → 密度/λ → 压力投影 ×7 迭代 ×2 子步），粒子与烧杯内壁、杯底和桌面碰撞；倾斜烧杯会真实泼洒。
+- **显存零拷贝**：粒子、仿真哈希与 1×1 液面高度纹理全部驻留显存；仿真 compute 写入后，路径追踪直接读取同一块显存，运行期没有任何 CPU 回读或 staging 拷贝。
+- **实时光追**：`liquid_heightfield.comp` 用原子最大值把杯内液面高度归约到 1×1 纹理，`path_tracer.rgen` / `path_tracer.comp` 在每次弹射中采样该纹理做**解析水平面求交**，然后按 Fresnel 做天空/柔光箱反射 + 折射，并按路径长度做淡青蓝吸收——水面能干净地放大杯内物体，没有步进噪声。
 - **交互**：左键拖拽倾斜/旋转烧杯（倒液），右键拖拽环绕相机，滚轮缩放；UI 提供自动倾斜演示、暂停仿真与复位。
-- 典型性能：RTX 5070、1280×720、1 spp、5 跳约 30–45 FPS（同时运行 20 次 PBF dispatch）。
+- 典型性能：RTX 5070、1280×720、1 spp、5 跳约 120–200 FPS（含每帧 30 次 PBF dispatch 与 2 次水面归约 dispatch）。
 
 实现细节（缓冲布局、PBF 参数、零拷贝数据流、性能与调试方法）见 [docs/liquid_beaker.md](docs/liquid_beaker.md)。
 
@@ -172,8 +172,9 @@ Android 性能（骁龙 8 Elite Gen 5 / Adreno 840 实测，1304×600 渲染）�
 
 - 累积渲染在低采样数下仍有轻微噪点，需要多帧收敛
 - 阴影射线使用 `rayQuery` 并标记为 opaque，alpha mask 材质在阴影中按不透明处理
-- 液体为粒子近似：深水柱在有限迭代下会轻微压缩，液面保留颗粒感；玻璃在阴影射线中按不透明处理，液体体积主要由环境光与杯口直射光照明，未实现焦散
-- 烧杯材质使用负 IOR 标记薄玻璃，一次界面折射后跨过壁厚，避免双壁烧杯一次穿越消耗 4 次弹射
+- 液体为粒子近似：深水柱在有限迭代下会轻微压缩；水面由 1×1 高度纹理做解析平面求交，因此是水平面（叠加毫米级静态涟漪法线），未实现逐像素波浪、焦散与泡沫
+- 烧杯玻璃在阴影射线中按不透明处理，杯内主要靠环境光与杯口直射光照明；玻璃不投射阴影
+- 水面以下的杯壁使用水→玻璃的相对 IOR，避免水→玻璃界面错误全内反射压黑水体
 - Android compute 路径的主射线同样按不透明处理，alpha mask 仅影响材质外观
 - Android 默认使用 `compute + VK_KHR_ray_query` 后端；设备不支持 ray query 时无法运行
 - Android 不支持 RenderDoc 抓帧与命令行截图，验证时使用 `adb exec-out screencap`

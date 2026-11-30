@@ -223,7 +223,7 @@ void GpuScene::create(Context& context, Resources& resources, const Scene& scene
         VkAccelerationStructureInstanceKHR asInstance{};
         asInstance.transform = toTransformMatrix(inst.transform);
         asInstance.instanceCustomIndex = static_cast<uint32_t>(i);
-        asInstance.mask = 0xFF;
+        asInstance.mask = inst.castsShadow ? 0xFF : 0xFE;
         asInstance.instanceShaderBindingTableRecordOffset = 0;
         asInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         asInstance.accelerationStructureReference =

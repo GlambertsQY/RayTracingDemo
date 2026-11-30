@@ -5,6 +5,10 @@
 #include <string>
 #include <vector>
 
+// 烧杯整体抬高量：杯底外表面与桌面共面时，折射光线的偏移起点会落进桌面内部，
+// 导致透过水面的桌面色发黑。抬高几毫米即可避免共面自交。
+constexpr float kBeakerLift = 0.006f;
+
 struct Vertex
 {
     glm::vec3 position;
@@ -48,6 +52,7 @@ struct Instance
     glm::mat4 transform{1.0f};
     int mesh = 0;
     int material = -1;
+    bool castsShadow = true;   // false 时从阴影射线中排除（玻璃烧杯等透明物体）
 };
 
 struct Light

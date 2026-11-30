@@ -3,168 +3,112 @@
 
 #include "shared/liquid_types.glsl"
 
-// 液体粒子 SSBO 由 LiquidSim 的 compute shader 每帧直接写入；
-// 这里的绑定指向同一个 VkBuffer，路径追踪无需任何 CPU 回读（显存零拷贝）。
-layout(scalar, set = 0, binding = 19) readonly buffer LiquidParticles { LiquidParticle gLiquidParticles[]; };
-layout(set = 0, binding = 20) readonly buffer LiquidRenderHeads { uint gLiquidHeads[]; };
-layout(set = 0, binding = 21) readonly buffer LiquidRenderNext { uint gLiquidNext[]; };
+// 液面高度由仿真 compute 归约到一张 1x1 纹理（GPU 内完成，运行期无 CPU 回读）。
+// 路径追踪直接采样同一张纹理做解析水平面求交，稳定无步进噪声（显存零拷贝）。
+layout(set = 0, binding = 19) uniform sampler2D gWaterHeight;
 layout(scalar, set = 0, binding = 22) uniform LiquidConstantsBlock { LiquidConstants lc; };
 
-struct LiquidHit
+const float kWaterSurfaceOffset = 0.008;   // 液面略低于最高粒子中心，贴合粒子半径
+
+float waterLevel()
+{
+    if (lc.counts.w == 0u)
+    {
+        return 0.0;
+    }
+    return textureLod(gWaterHeight, vec2(0.5), 0.0).r - kWaterSurfaceOffset;
+}
+
+// 杯内水域：倒到桌面上的水不参与液面求交
+bool inWaterColumn(vec3 position)
+{
+    const vec3 local = (lc.worldToBeaker * vec4(position, 1.0)).xyz;
+    return length(local.xz) < lc.beakerShape.x - 0.004 && local.y < lc.beakerShape.z + 0.02;
+}
+
+bool isInsideWater(vec3 position)
+{
+    const float level = waterLevel();
+    return level > 0.0 && position.y < level && inWaterColumn(position);
+}
+
+// 玻璃界面外侧介质判定：水面以下的杯壁外侧是水，水面以上是空气
+bool mediumIsWater(vec3 position)
+{
+    const float level = waterLevel();
+    if (level <= 0.0 || position.y >= level)
+    {
+        return false;
+    }
+    const vec3 local = (lc.worldToBeaker * vec4(position, 1.0)).xyz;
+    return length(local.xz) < lc.beakerShape.x + 0.01 && local.y < lc.beakerShape.z;
+}
+
+struct WaterHit
 {
     bool  hit;
     float t;
     vec3  normal;
-    vec3  center;
+    bool  entering;
 };
 
-bool liquidIntersectSphere(vec3 origin, vec3 direction, vec3 center, float radius, out float tHit)
+// 解析水平面求交：稳定、无步进噪声，水面折射能干净地放大杯内物体
+WaterHit traceWater(vec3 origin, vec3 direction, float maxDistance)
 {
-    const vec3 oc = origin - center;
-    const float b = dot(oc, direction);
-    const float c = dot(oc, oc) - radius * radius;
-    const float discriminant = b * b - c;
-    if (discriminant < 0.0)
-    {
-        return false;
-    }
-    const float sqrtD = sqrt(discriminant);
-    float t = -b - sqrtD;
-    if (t < 1e-4)
-    {
-        t = -b + sqrtD;
-    }
-    if (t < 1e-4)
-    {
-        return false;
-    }
-    tHit = t;
-    return true;
-}
-
-// 哈希网格 DDA：沿射线遍历液体 AABB，对链表中粒子做解析球求交，返回最近命中。
-LiquidHit traceLiquid(vec3 origin, vec3 direction, float maxDistance)
-{
-    LiquidHit result;
+    WaterHit result;
     result.hit = false;
     result.t = maxDistance;
     result.normal = vec3(0.0, 1.0, 0.0);
-    result.center = vec3(0.0);
+    result.entering = true;
 
-    if (lc.counts.w == 0u || !(maxDistance > 0.0))
+    const float level = waterLevel();
+    if (lc.counts.w == 0u || level <= 0.0 || !(maxDistance > 0.0))
     {
         return result;
     }
 
-    const vec3 gridMin = lc.boundsMin.xyz;
-    const vec3 gridMax = lc.boundsMax.xyz;
-    const float cellSize = lc.boundsMin.w;
-    const float radius = lc.waterParams.w;
-    if (!(cellSize > 0.0) || !(radius > 0.0))
+    const bool startInside = isInsideWater(origin);
+    // 只处理“空气 -> 水”的入射面；从水里向上出射交给玻璃/空气处理
+    if (startInside)
+    {
+        return result;
+    }
+    if (direction.y >= -1e-5)
+    {
+        // 从上方往上看不到水面
+        if (origin.y > level)
+        {
+            return result;
+        }
+    }
+    const float denom = direction.y;
+    if (abs(denom) < 1e-5)
+    {
+        return result;
+    }
+    const float t = (level - origin.y) / denom;
+    if (t <= 0.0 || t >= maxDistance)
     {
         return result;
     }
 
-    vec3 dirSafe = direction;
-    dirSafe.x = abs(dirSafe.x) < 1e-8 ? 1e-8 : dirSafe.x;
-    dirSafe.y = abs(dirSafe.y) < 1e-8 ? 1e-8 : dirSafe.y;
-    dirSafe.z = abs(dirSafe.z) < 1e-8 ? 1e-8 : dirSafe.z;
-    const vec3 invDir = 1.0 / dirSafe;
-    const vec3 t0 = (gridMin - origin) * invDir;
-    const vec3 t1 = (gridMax - origin) * invDir;
-    const vec3 tSmall = min(t0, t1);
-    const vec3 tLarge = max(t0, t1);
-    const float tEnter = max(max(tSmall.x, tSmall.y), max(tSmall.z, 0.0));
-    const float tExit = min(min(tLarge.x, tLarge.y), min(tLarge.z, maxDistance));
-    if (!(tExit > tEnter))
+    const vec3 hitPosition = origin + direction * t;
+    if (!inWaterColumn(hitPosition))
     {
         return result;
     }
 
-    const ivec3 dims = ivec3(floor((gridMax - gridMin) / cellSize));
-    ivec3 cell = liquidCell(origin + direction * (tEnter + 1e-4), gridMin, cellSize);
-    cell = clamp(cell, ivec3(0), max(dims - ivec3(1), ivec3(0)));
-
-    ivec3 stepDir;
-    stepDir.x = direction.x > 0.0 ? 1 : (direction.x < 0.0 ? -1 : 0);
-    stepDir.y = direction.y > 0.0 ? 1 : (direction.y < 0.0 ? -1 : 0);
-    stepDir.z = direction.z > 0.0 ? 1 : (direction.z < 0.0 ? -1 : 0);
-
-    const vec3 cellMin = gridMin + vec3(cell) * cellSize;
-    vec3 tNext;
-    tNext.x = stepDir.x == 0
-                  ? 1e30
-                  : ((cellMin.x + (stepDir.x > 0 ? cellSize : 0.0)) - origin.x) / direction.x;
-    tNext.y = stepDir.y == 0
-                  ? 1e30
-                  : ((cellMin.y + (stepDir.y > 0 ? cellSize : 0.0)) - origin.y) / direction.y;
-    tNext.z = stepDir.z == 0
-                  ? 1e30
-                  : ((cellMin.z + (stepDir.z > 0 ? cellSize : 0.0)) - origin.z) / direction.z;
-    const vec3 tDelta = abs(vec3(cellSize) / dirSafe);
-    const uint hashMask = uint(lc.boundsMax.w);
-
-    float bestT = maxDistance;
-    for (int iteration = 0; iteration < 96; ++iteration)
-    {
-        const uint bucket = liquidHash(cell) & hashMask;
-        uint node = gLiquidHeads[bucket];
-        int guard = 0;
-        while (node != 0xFFFFFFFFu && guard < 128)
-        {
-            const uint particleIndex = node / 27u;
-            if (particleIndex < lc.counts.x)
-            {
-                const LiquidParticle particle = gLiquidParticles[particleIndex];
-                if (particle.position.w > 0.5)
-                {
-                    float t = 0.0;
-                    if (liquidIntersectSphere(origin, direction, particle.position.xyz, radius, t) && t < bestT)
-                    {
-                        bestT = t;
-                        result.hit = true;
-                        result.t = t;
-                        result.center = particle.position.xyz;
-                        result.normal = normalize(origin + direction * t - particle.position.xyz);
-                    }
-                }
-            }
-            node = gLiquidNext[node];
-            ++guard;
-        }
-
-        const float cellExit = min(tNext.x, min(tNext.y, tNext.z));
-        if (bestT <= cellExit || cellExit >= tExit)
-        {
-            break;
-        }
-
-        if (tNext.x <= tNext.y && tNext.x <= tNext.z)
-        {
-            cell.x += stepDir.x;
-            tNext.x += tDelta.x;
-        }
-        else if (tNext.y <= tNext.z)
-        {
-            cell.y += stepDir.y;
-            tNext.y += tDelta.y;
-        }
-        else
-        {
-            cell.z += stepDir.z;
-            tNext.z += tDelta.z;
-        }
-
-        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, dims)))
-        {
-            break;
-        }
-    }
-
+    // 静水法线接近竖直；毫米级静态涟漪只提供轻微的反射变化
+    const float rippleX = 0.0025 * sin(hitPosition.z * 38.0) + 0.0016 * sin(hitPosition.x * 51.0);
+    const float rippleZ = 0.0025 * cos(hitPosition.x * 34.0) + 0.0016 * cos(hitPosition.z * 57.0);
+    result.normal = normalize(vec3(rippleX, 1.0, rippleZ));
+    result.hit = true;
+    result.t = t;
+    result.entering = true;
     return result;
 }
 
-struct LiquidShadeResult
+struct WaterShadeResult
 {
     vec3 origin;
     vec3 direction;
@@ -172,93 +116,87 @@ struct LiquidShadeResult
     vec3 radiance;
 };
 
-// 用命中点周围的粒子密度梯度做平滑法线：几何轮廓仍是球并集，
-// 但着色法线连续，液面看起来是流动水面而不是一颗颗小球。
-vec3 liquidSmoothedNormal(vec3 hitPosition, vec3 fallbackNormal)
+// 清水：Fresnel 环境反射 + 折射，几乎无吸收。反射直接取天空/柔光箱，
+// 折射光线继续路径追踪，从而真实地采样水面后方的场景。
+WaterShadeResult shadeWater(const WaterHit hit, vec3 origin, vec3 direction, vec3 throughput)
 {
-    const float radius = max(lc.waterParams.w * 2.6, 0.04);
-    const float cellSize = lc.boundsMin.w;
-    const ivec3 center = liquidCell(hitPosition, lc.boundsMin.xyz, cellSize);
-    const uint hashMask = uint(lc.boundsMax.w);
-    vec3 gradient = vec3(0.0);
-
-    for (int dz = -1; dz <= 1; ++dz)
-    {
-        for (int dy = -1; dy <= 1; ++dy)
-        {
-            for (int dx = -1; dx <= 1; ++dx)
-            {
-                const uint bucket = liquidHash(center + ivec3(dx, dy, dz)) & hashMask;
-                uint node = gLiquidHeads[bucket];
-                int guard = 0;
-                while (node != 0xFFFFFFFFu && guard < 96)
-                {
-                    const uint particleIndex = node / 27u;
-                    if (particleIndex < lc.counts.x)
-                    {
-                        const LiquidParticle particle = gLiquidParticles[particleIndex];
-                        if (particle.position.w > 0.5)
-                        {
-                            const vec3 delta = hitPosition - particle.position.xyz;
-                            const float distanceSquared = dot(delta, delta);
-                            if (distanceSquared < radius * radius && distanceSquared > 1e-8)
-                            {
-                                const float weight = 1.0 - distanceSquared / (radius * radius);
-                                gradient += (delta * inversesqrt(distanceSquared)) * (weight * weight);
-                            }
-                        }
-                    }
-                    node = gLiquidNext[node];
-                    ++guard;
-                }
-            }
-        }
-    }
-
-    if (dot(gradient, gradient) > 1e-8)
-    {
-        return normalize(gradient);
-    }
-    return fallbackNormal;
-}
-
-// 水体近似：Fresnel 环境反射 + 直接光 + 带蓝色吸收的漫反射继续弹射。
-// 使用粒子密度梯度平滑后的法线，让密集粒子并集读起来像连续液面。
-LiquidShadeResult shadeLiquid(const LiquidHit hit, vec3 origin, vec3 direction, vec3 throughput, bool smoothNormal)
-{
-    LiquidShadeResult result;
+    WaterShadeResult result;
     result.origin = origin;
     result.direction = direction;
     result.throughput = throughput;
     result.radiance = vec3(0.0);
 
+    const float ior = max(lc.waterParams.x, 1.001);
+    const vec3 normal = hit.normal;
     const vec3 hitPosition = origin + direction * hit.t;
-    vec3 normal = smoothNormal ? liquidSmoothedNormal(hitPosition, hit.normal) : hit.normal;
-    if (dot(normal, direction) > 0.0)
-    {
-        normal = -normal;
-    }
-    const float cosView = clamp(dot(normal, -direction), 1e-3, 1.0);
-    const float fresnel = fresnelDielectric(cosView, max(lc.waterParams.x, 1.001));
-    const vec3 tint = lc.waterColor.rgb;
-    const vec3 diffuse = tint * 0.70;
-
-    result.radiance += throughput * (1.0 - fresnel) * explicitLighting(hitPosition, normal, diffuse);
-    // 玻璃在阴影射线中按不透明处理，杯身内部接不到直射光；
-    // 用天空半球补光让液体体积保持通透的蓝色，而不是发黑
-    result.radiance += throughput * diffuse * skyGradient(normal) * 0.85;
+    const float cosTheta = clamp(dot(normal, -direction), 1e-3, 1.0);
+    const float fresnel = fresnelDielectric(cosTheta, ior);
 
     const vec3 reflected = reflect(direction, normal);
-    result.radiance += throughput * fresnel * skyRadiance(reflected) * mix(vec3(1.0), tint, 0.35);
+    {
+        // 水面反射主要来自天空/顶部柔光箱；显式采样可显著降低 1 spp 噪点。
+        // 天空与灯板的高动态范围差很多，分开控制强度：天空给可读的镜面感，
+        // 灯板反射压到较低比例，否则 6.0 的灯亮度会直接过曝成白块。
+        const float skyFresnel = clamp(fresnel * 6.0, 0.0, 0.60);
+        result.radiance += throughput * skyFresnel * skyRadiance(reflected) *
+                           mix(vec3(1.0), lc.waterColor.rgb, 0.20);
+        const float lightFresnel = clamp(fresnel * 2.0, 0.0, 0.10);
 
-    // 高光处的太阳/灯光闪烁：让粒子表面读起来像湿润液体而不是哑光小球
-    const vec3 sunDirection = normalize(fc.sunDir.xyz);
-    const float sunGlint = pow(max(dot(reflected, sunDirection), 0.0), 384.0);
-    result.radiance += throughput * fresnel * fc.sunColor.rgb * fc.sunColor.w * sunGlint * 0.35;
+        // 矩形面光源的镜面反射（反射 NEE）：把反射光线与灯板平面求交，
+        // 命中面光源矩形时直接叠加其辐射亮度，得到清晰的水面高光/窗影，且无额外噪点。
+        const int lightCount = int(fc.lightCount);
+        for (int lightIndex = 0; lightIndex < lightCount; ++lightIndex)
+        {
+            const GpuLight light = gLights[lightIndex];
+            if (int(light.position.w + 0.5) != 0)
+            {
+                continue;
+            }
+            const vec3 lightNormal = normalize(cross(light.u.xyz, light.v.xyz));
+            const float denom = dot(reflected, lightNormal);
+            if (denom >= -1e-5)
+            {
+                continue;
+            }
+            const float lightT = dot(light.position.xyz - hitPosition, lightNormal) / denom;
+            if (lightT <= 0.0)
+            {
+                continue;
+            }
+            const vec3 lightPoint = hitPosition + reflected * lightT;
+            const vec3 offset = lightPoint - light.position.xyz;
+            const vec2 uv = vec2(dot(offset, light.u.xyz) / max(dot(light.u.xyz, light.u.xyz), 1e-8),
+                                 dot(offset, light.v.xyz) / max(dot(light.v.xyz, light.v.xyz), 1e-8));
+            if (abs(uv.x) > 1.0 || abs(uv.y) > 1.0)
+            {
+                continue;
+            }
+            const float edge = (1.0 - smoothstep(0.80, 1.0, abs(uv.x))) *
+                               (1.0 - smoothstep(0.80, 1.0, abs(uv.y)));
+            result.radiance += throughput * lightFresnel * light.emission.rgb * edge;
+        }
+    }
 
-    result.direction = cosineHemisphere(normal);
-    result.throughput = throughput * diffuse * (1.0 - fresnel);
-    result.origin = hitPosition + normal * 0.004;
+    const float eta = 1.0 / ior;
+    vec3 refracted = refract(direction, normal, eta);
+    if (dot(refracted, refracted) < 1e-6 || any(isnan(refracted)))
+    {
+        result.direction = normalize(reflected);
+        result.origin = hitPosition + result.direction * 0.0015;
+        return result;
+    }
+
+    // 清水只在界面给一点点青蓝偏色，主要色偏来自下一次弹射按路径长度做的吸收
+    const vec3 transmissionTint = mix(vec3(1.0), lc.waterColor.rgb, 0.20);
+    result.direction = normalize(refracted);
+    // 水线附近（贴近杯壁的薄水层）略微增强青蓝，读起来更像水的边界
+    const vec3 localHit = (lc.worldToBeaker * vec4(hitPosition, 1.0)).xyz;
+    const float wallDistance = (lc.beakerShape.x - length(localHit.xz)) / max(lc.beakerShape.x, 1e-3);
+    const float meniscus = 1.0 - smoothstep(0.0, 0.08, wallDistance);
+    const vec3 waterTint = mix(transmissionTint, lc.waterColor.rgb * 1.10, meniscus * 0.30);
+
+    result.throughput = throughput * waterTint * (1.0 - fresnel);
+    result.origin = hitPosition + result.direction * 0.0015;
     return result;
 }
 

@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_scalar_block_layout : require
+
+#include "shared/liquid_types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// 把杯内粒子的最高点归约成一张 1x1 的 R32_UINT 纹理（float 位模式单调，可直接原子最大值）。
+// 光追据此在 GPU 上拿到液面高度，做解析水平面求交；全程无 CPU 回读。
+layout(scalar, set = 0, binding = 0) readonly buffer Particles { LiquidParticle gParticles[]; };
+layout(set = 0, binding = 4, r32ui) uniform uimage2D gHeightBits;
+layout(scalar, set = 0, binding = 6) uniform LiquidConstantsBlock { LiquidConstants lc; };
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= lc.counts.x)
+    {
+        return;
+    }
+
+    const LiquidParticle particle = gParticles[index];
+    if (particle.position.w < 0.5)
+    {
+        return;
+    }
+
+    // 只统计杯内粒子：倒到桌面的水不应抬高档位
+    const vec3 local = (lc.worldToBeaker * vec4(particle.position.xyz, 1.0)).xyz;
+    if (length(local.xz) > lc.beakerShape.x || local.y > lc.beakerShape.z)
+    {
+        return;
+    }
+
+    imageAtomicMax(gHeightBits, ivec2(0), floatBitsToUint(particle.position.y));
+}

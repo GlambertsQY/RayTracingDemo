@@ -107,7 +107,8 @@ set(SHADER_FILES
   liquid_predict.comp
   liquid_density.comp
   liquid_relax.comp
-  liquid_render_grid.comp
+  liquid_heightfield.comp
+  liquid_surface.comp
 )
 
 set(SHADER_SPV "")

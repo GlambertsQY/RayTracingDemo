@@ -43,7 +43,7 @@ void main()
     const float dt = lc.simParams.x;
     const float h = lc.simParams.y;
     const float h2 = h * h;
-    const float particleRadius = lc.waterParams.w;   // 用渲染半径做碰撞，保证可见球体不穿玻璃/桌面
+    const float particleRadius = lc.beakerShape.w;
     const float restDensity = max(lc.waterColor.w, 1e-3);
     const float spiky = -45.0 / (kPi * pow(h, 6.0));
 
@@ -97,7 +97,7 @@ void main()
 
     pressureDelta /= restDensity;
     // 限幅防止数值爆点；PBF 正常修正量远小于此
-    const float maxDelta = h * 0.25;
+    const float maxDelta = h * 0.10;
     const float deltaLength = length(pressureDelta);
     if (deltaLength > maxDelta)
     {

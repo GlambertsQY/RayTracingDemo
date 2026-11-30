@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_scalar_block_layout : require
+
+#include "shared/liquid_types.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+// 归约结果 -> 可采样的 1x1 液面高度纹理。光追把这张纹理当常量液面高度使用。
+layout(set = 0, binding = 4, r32ui) uniform readonly uimage2D gHeightBits;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D gHeightfield;
+layout(scalar, set = 0, binding = 6) uniform LiquidConstantsBlock { LiquidConstants lc; };
+
+void main()
+{
+    const uint bits = imageLoad(gHeightBits, ivec2(0)).r;
+    float level = bits == 0u ? 0.0 : uintBitsToFloat(bits);
+
+    // 液面不得超过杯口，避免倒液瞬间的飞溅粒子把平面抬到杯外
+    const float rimLimit = lc.beakerShape.y + (lc.beakerShape.z - lc.beakerShape.y) * 0.97;
+    level = min(level, rimLimit);
+    imageStore(gHeightfield, ivec2(0), vec4(level, 0.0, 0.0, 0.0));
+}

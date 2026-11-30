@@ -836,14 +836,18 @@ Scene buildLiquidScene()
         return index;
     };
 
-    // 负 IOR：薄壁玻璃标记（着色器一次界面折射 + 跨过壁厚），避免双壁烧杯消耗 4 次弹射
-    const int matGlass = addMaterial({0.93f, 0.98f, 1.0f}, 0.02f, 0.0f, 1.0f, -1.45f);
+    // 薄壁玻璃（1 cm 壁厚）：使用真实折射，避免过厚的圆柱壁形成透镜；
+    // 清水在液体着色里按 1.33 单独做水面折射。
+    const int matGlass = addMaterial({0.93f, 0.98f, 1.0f}, 0.02f, 0.0f, 1.0f, 1.45f);
     const int matTable = addMaterial({0.16f, 0.09f, 0.055f}, 0.32f);
     const int matFloor = addMaterial({0.20f, 0.20f, 0.21f}, 0.62f);
     const int matWall = addMaterial({0.30f, 0.28f, 0.26f}, 0.80f);
     const int matMetal = addMaterial({0.95f, 0.94f, 0.92f}, 0.10f, 1.0f);
     const int matRed = addMaterial({0.62f, 0.10f, 0.08f}, 0.42f);
+    const int matBlue = addMaterial({0.09f, 0.32f, 0.72f}, 0.38f);
     const int matSoftbox = addEmissiveMaterial({7.0f, 6.9f, 6.7f});
+    // 背墙上的冷色“窗”：给清水提供可读的镜面反射，并让杯体有一圈背光轮廓
+    const int matWindow = addEmissiveMaterial({1.0f, 1.1f, 1.3f});
 
     // --- 网格
     const int boxMesh = static_cast<int>(scene.meshes.size());
@@ -851,7 +855,8 @@ Scene buildLiquidScene()
     const int sphereMesh = static_cast<int>(scene.meshes.size());
     scene.meshes.push_back(makeSphere(48, 24));
     const int beakerMesh = static_cast<int>(scene.meshes.size());
-    scene.meshes.push_back(makeBeaker(0.40f, 0.365f, 1.10f, 0.035f, 96));
+    // 薄壁烧杯：3.5 cm 壁厚相当于厚圆柱透镜，会把杯内水面和方块折射成竖条
+    scene.meshes.push_back(makeBeaker(0.375f, 0.365f, 1.10f, 0.012f, 96));
     for (auto& mesh : scene.meshes)
     {
         finalizeTangents(mesh);
@@ -886,15 +891,30 @@ Scene buildLiquidScene()
                     glm::scale(glm::mat4(1.0f), glm::vec3(0.36f, 0.36f, 0.36f)),
                 boxMesh, matRed);
 
+    // 沉在烧杯水中的蓝色方块：隔着水面看会明显折射/放大，是清水最直观的参照物。
+    // 液体粒子不单独渲染（只提取高度场），所以方块与粒子重叠也不会看到穿模。
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.03f, 0.21f, -0.02f)) *
+                    glm::rotate(glm::mat4(1.0f), glm::radians(-24.0f), glm::vec3(0.0f, 1.0f, 0.0f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(0.34f, 0.34f, 0.34f)),
+                boxMesh, matBlue);
+
     // --- 玻璃烧杯（应用每帧更新其变换，用于鼠标倾斜/倒液）
-    const int beakerInstance =
-        addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 0.0f)), beakerMesh, matGlass);
+    // 抬高 6 mm：杯底外表面与桌面共面时，折射偏移会把光线起点推进桌面内部
+    const int beakerInstance = addInstance(
+        glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, kBeakerLift, 0.0f)), beakerMesh, matGlass);
     scene.beakerInstance = beakerInstance;
+    // 玻璃烧杯不参与阴影射线：否则桌面/水体内部会被整只烧杯压黑，清水无法透光
+    scene.instances[beakerInstance].castsShadow = false;
 
     // --- 顶部柔光箱
     addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 2.42f, -0.10f)) *
                     glm::scale(glm::mat4(1.0f), glm::vec3(1.0f, 0.035f, 1.0f)),
                 boxMesh, matSoftbox);
+
+    // --- 背墙窗形面光源：水面在掠射角会反射出这块亮面
+    addInstance(glm::translate(glm::mat4(1.0f), glm::vec3(-0.70f, 2.30f, -3.04f)) *
+                    glm::scale(glm::mat4(1.0f), glm::vec3(3.0f, 1.9f, 0.06f)),
+                boxMesh, matWindow);
 
     // --- 解析光源：朝下的矩形柔光箱
     Light softbox;
@@ -904,6 +924,15 @@ Scene buildLiquidScene()
     softbox.u = glm::vec3(0.5f, 0.0f, 0.0f);
     softbox.v = glm::vec3(0.0f, 0.0f, 0.5f);
     scene.lights.push_back(softbox);
+
+    // 窗形面光源（朝向相机，用于水面镜面反射 NEE）
+    Light window;
+    window.type = 0;
+    window.position = glm::vec3(-0.70f, 2.30f, -2.97f);
+    window.emission = glm::vec3(1.0f, 1.1f, 1.3f);
+    window.u = glm::vec3(1.5f, 0.0f, 0.0f);
+    window.v = glm::vec3(0.0f, 0.95f, 0.0f);
+    scene.lights.push_back(window);
 
     scene.computeBounds();
     return scene;

@@ -91,7 +91,9 @@ void main()
     }
 
     const float restDensity = max(lc.waterColor.w, 1e-3);
-    const float constraint = density / restDensity - 1.0;
+    // 只抵抗压缩：自由表面粒子天然欠密度，若也求解负约束会产生巨大吸引力，
+    // 把表面粒子互相拉成团、并在下一帧被压力弹飞（高度场出现 >1 m 的尖峰）。
+    const float constraint = max(density / restDensity - 1.0, 0.0);
     const float denominator =
         (dot(gradientSum, gradientSum) + gradientSquared) / (restDensity * restDensity) + 1e-6;
     gLambda[index] = -constraint / denominator;

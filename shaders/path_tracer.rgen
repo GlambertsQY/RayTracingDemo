@@ -21,13 +21,12 @@ bool traceOcclusion(vec3 origin, vec3 direction, float maxDistance)
     }
 
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, gTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0xFF, origin,
+    rayQueryInitializeEXT(query, gTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0x01, origin,
                           0.005, direction, maxDistance);
     while (rayQueryProceedEXT(query))
     {
     }
     return rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-    // DEBUG: return false;
 }
 
 #include "shared/lighting.glsl"
@@ -76,14 +75,14 @@ void main()
             gPayload.normal = vec3(0.0);
             gPayload.uv = vec2(0.0);
 
-            traceRayEXT(gTlas, gl_RayFlagsNoneEXT, 0xFF, 0u, 0u, 0u, origin, 0.005, direction, 1e30, 0);
+            traceRayEXT(gTlas, gl_RayFlagsNoneEXT, 0xFF, 0u, 0u, 0u, origin, 0.0015, direction, 1e30, 0);
 
-            // 液体粒子为解析球求交（不在 TLAS 中），与玻璃/场景最近命中比较
-            const LiquidHit liquid = traceLiquid(origin, direction, gPayload.t >= 0.0 ? gPayload.t : 1e30);
+            // 水面高度场求交（不在 TLAS 中），与玻璃/场景最近命中比较
+            const WaterHit water = traceWater(origin, direction, gPayload.t >= 0.0 ? gPayload.t : 1e30);
 
             // 体积雾：沿主射线做等距单次散射积分，其余弹射只做透射衰减（间接雾贡献远小于直接可见雾）
             const float surfaceDistance =
-                liquid.hit ? liquid.t : (gPayload.t >= 0.0 ? gPayload.t : fc.fogDistance);
+                water.hit ? water.t : (gPayload.t >= 0.0 ? gPayload.t : fc.fogDistance);
             const float sigmaT = fc.fogDensity;
             if (sigmaT > 1e-6)
             {
@@ -94,9 +93,16 @@ void main()
                 throughput *= exp(-sigmaT * surfaceDistance);
             }
 
-            if (liquid.hit)
+            // 水体吸收：光线在水内传播的距离越长，红/绿通道衰减越明显，清水呈现淡青蓝色
+            if (isInsideWater(origin))
             {
-                const LiquidShadeResult shade = shadeLiquid(liquid, origin, direction, throughput, bounce < 3);
+                const vec3 sigmaWater = (vec3(1.0) - lc.waterColor.rgb) * max(lc.waterParams.z, 0.0);
+                throughput *= exp(-sigmaWater * surfaceDistance);
+            }
+
+            if (water.hit)
+            {
+                const WaterShadeResult shade = shadeWater(water, origin, direction, throughput);
                 radiance += shade.radiance;
                 throughput = shade.throughput;
                 origin = shade.origin;
@@ -184,7 +190,11 @@ void main()
                 // 避免双壁烧杯一次穿越消耗 4 次弹射（视觉上仍保留壁厚轮廓）。
                 const float glassIor = abs(material.ior);
                 const bool thinGlass = material.ior < 0.0;
-                const float fresnel = fresnelDielectric(nDotV, glassIor);
+                // 玻璃外侧介质可能是空气或水：水面以下的杯壁必须用 1.33/1.45，
+                // 否则水→玻璃界面会错误地全内反射，水体/杯底被压黑。
+                const float outsideIor = mediumIsWater(hitPosition) ? max(lc.waterParams.x, 1.0) : 1.0;
+                const float relativeIor = glassIor / outsideIor;
+                const float fresnel = fresnelDielectric(nDotV, relativeIor);
                 vec3 nextDirection;
                 bool refracted = false;
                 if (rand() < fresnel)
@@ -193,7 +203,7 @@ void main()
                 }
                 else
                 {
-                    const float eta = entering ? (1.0 / glassIor) : glassIor;
+                    const float eta = entering ? (1.0 / relativeIor) : relativeIor;
                     nextDirection = refract(direction, refractionNormal, eta);
                     refracted = true;
                     if (dot(nextDirection, nextDirection) < 1e-6 || any(isnan(nextDirection)))
@@ -203,7 +213,7 @@ void main()
                     }
                 }
                 direction = normalize(nextDirection);
-                origin = hitPosition + direction * ((thinGlass && refracted) ? 0.045 : 0.005);
+                origin = hitPosition + direction * ((thinGlass && refracted) ? 0.070 : 0.0015);
             }
             else if (metallic > 0.5)
             {
@@ -215,13 +225,13 @@ void main()
                 }
                 throughput *= weight;
                 direction = nextDirection;
-                origin = hitPosition + direction * 0.005;
+                origin = hitPosition + direction * 0.0015;
             }
             else
             {
                 direction = cosineHemisphere(normal);
                 throughput *= diffuseAlbedo;
-                origin = hitPosition + direction * 0.005;
+                origin = hitPosition + direction * 0.0015;
             }
 
             if (!isFiniteVec(direction) || dot(direction, direction) < 1e-8)

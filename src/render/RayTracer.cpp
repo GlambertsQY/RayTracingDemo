@@ -113,8 +113,8 @@ void RayTracer::init(Context& context, Resources& resources, VkFormat colorForma
     bindings[17].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     bindings[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[18].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
-    // 液体粒子：仿真 compute 写入，光追 raygen/compute 直接读取（同一 VkBuffer，零拷贝）
-    bindings[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    // 水面高度场：仿真 compute 写入显存纹理，光追 raygen/compute 直接采样（零拷贝）
+    bindings[19].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bindings[19].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     bindings[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[20].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
@@ -590,7 +590,7 @@ void RayTracer::createDescriptors(const GpuScene& scene)
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTextureCount + 2},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTextureCount + 3},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6},
     };
 
@@ -651,18 +651,19 @@ void RayTracer::createDescriptors(const GpuScene& scene)
                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorBufferInfo shadowConstantsInfo{m_shadowMap.constantsBuffer().buffer, 0, VK_WHOLE_SIZE};
 
-    VkBuffer liquidParticleBuffer =
-        m_liquidBindings.particles != VK_NULL_HANDLE ? m_liquidBindings.particles : m_dummyStorage.buffer;
-    VkBuffer liquidHeadsBuffer =
-        m_liquidBindings.renderHeads != VK_NULL_HANDLE ? m_liquidBindings.renderHeads : m_dummyStorage.buffer;
-    VkBuffer liquidNextBuffer =
-        m_liquidBindings.renderNext != VK_NULL_HANDLE ? m_liquidBindings.renderNext : m_dummyStorage.buffer;
     VkBuffer liquidConstantsBuffer =
         m_liquidBindings.constants != VK_NULL_HANDLE ? m_liquidBindings.constants : m_dummyUniform.buffer;
-    VkDescriptorBufferInfo liquidParticleInfo{liquidParticleBuffer, 0, VK_WHOLE_SIZE};
-    VkDescriptorBufferInfo liquidHeadsInfo{liquidHeadsBuffer, 0, VK_WHOLE_SIZE};
-    VkDescriptorBufferInfo liquidNextInfo{liquidNextBuffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo liquidConstantsInfo{liquidConstantsBuffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo dummyStorageInfo{m_dummyStorage.buffer, 0, VK_WHOLE_SIZE};
+
+    const VkDescriptorImageInfo waterFallback{scene.sampler,
+                                              scene.textures.empty() ? VK_NULL_HANDLE : scene.textures[0].view,
+                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo waterInfo =
+        m_liquidBindings.heightfieldView != VK_NULL_HANDLE
+            ? VkDescriptorImageInfo{m_liquidBindings.heightfieldSampler, m_liquidBindings.heightfieldView,
+                                    VK_IMAGE_LAYOUT_GENERAL}
+            : waterFallback;
 
     VkWriteDescriptorSet writes[23]{};
     for (uint32_t i = 0; i < 23; ++i)
@@ -719,12 +720,12 @@ void RayTracer::createDescriptors(const GpuScene& scene)
     writes[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[18].pBufferInfo = &shadowConstantsInfo;
 
-    writes[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[19].pBufferInfo = &liquidParticleInfo;
+    writes[19].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[19].pImageInfo = &waterInfo;
     writes[20].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[20].pBufferInfo = &liquidHeadsInfo;
+    writes[20].pBufferInfo = &dummyStorageInfo;
     writes[21].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[21].pBufferInfo = &liquidNextInfo;
+    writes[21].pBufferInfo = &dummyStorageInfo;
     writes[22].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     writes[22].pBufferInfo = &liquidConstantsInfo;
 

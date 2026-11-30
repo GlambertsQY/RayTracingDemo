@@ -422,9 +422,9 @@ void Application::updateScene(int sceneIndex)
         m_settings.maxBounces = 3;
         m_settings.neeBounces = 1;
 #else
-        // 薄壁玻璃只需 2 次界面折射即可看到液体/背景，保留 5 跳用于液面与桌面
-        m_settings.maxBounces = 5;
-        m_settings.neeBounces = 5;
+        // 双壁玻璃 + 水面需要多次界面折射，保留 8 跳
+        m_settings.maxBounces = 8;
+        m_settings.neeBounces = 8;
 #endif
     }
     else
@@ -512,11 +512,11 @@ void Application::updateScene(int sceneIndex)
     }
     else if (actualScene == 6)
     {
-        // 贴近桌面观察烧杯与液体，偏右前方便于看到玻璃壁折射
-        m_camera.target = glm::vec3(0.0f, 0.55f, 0.0f);
-        m_camera.distance = 2.35f;
+        // 接近视平线的低角度：水面呈掠射角，Fresnel 反射更强，且视线穿过水体看到后方物体折射
+        m_camera.target = glm::vec3(0.0f, 0.50f, 0.0f);
+        m_camera.distance = 1.90f;
         m_camera.yaw = glm::radians(24.0f);
-        m_camera.pitch = glm::radians(12.0f);
+        m_camera.pitch = glm::radians(50.0f);
     }
     m_camera.aspect =
         static_cast<float>(m_swapchain.extent.width) / static_cast<float>(std::max(m_swapchain.extent.height, 1u));
@@ -609,7 +609,7 @@ void Application::resetBeaker()
 {
     m_beakerTilt = 0.0f;
     m_beakerYaw = 0.0f;
-    const glm::mat4 transform(1.0f);
+    const glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, kBeakerLift, 0.0f));
 
     if (m_beakerInstance >= 0 && m_activeScene >= 0 &&
         m_beakerInstance < static_cast<int>(m_scenes[m_activeScene].instances.size()))
@@ -620,7 +620,7 @@ void Application::resetBeaker()
 
     const glm::mat4 beakerTransform = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f)) * transform;
     m_liquid.reset(beakerTransform);
-    m_liquidSettleFrames = 120;
+    m_liquidSettleFrames = 300;
     m_resetAccumulation = true;
     m_settings.pauseLiquid = false;
 }
@@ -641,20 +641,27 @@ void Application::updateBeaker(float dtSeconds)
 
     // 烧杯绕杯底中心倾斜，液体碰撞在局部空间计算，倾倒后可自然洒到桌面
     const glm::mat4 transform =
-        glm::translate(glm::mat4(1.0f), glm::vec3(0.0f)) *
+        glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, kBeakerLift, 0.0f)) *
         glm::rotate(glm::mat4(1.0f), m_beakerYaw, glm::vec3(0.0f, 1.0f, 0.0f)) *
         glm::rotate(glm::mat4(1.0f), m_beakerTilt, glm::vec3(1.0f, 0.0f, 0.0f));
 
     m_gpuScene.setInstanceTransform(static_cast<uint32_t>(m_beakerInstance), transform);
     m_liquid.setFrame(transform, dtSeconds);
 
-    if (m_liquidSettleFrames > 0 || m_settings.animate)
+    // 液体在动时每帧都必须放弃累积，否则移动的水面会被平均成灰雾；静止后再收敛
+    if (m_liquidSettleFrames > 0 || m_settings.animate || !m_settings.pauseLiquid)
     {
         m_resetAccumulation = true;
         if (m_liquidSettleFrames > 0)
         {
             --m_liquidSettleFrames;
         }
+    }
+
+    // 截图模式：等液体稳定后自动暂停，让累积缓冲收敛出一张干净的水面图
+    if (!m_options.screenshot.empty() && m_liquidSettleFrames == 0 && !m_settings.pauseLiquid)
+    {
+        m_settings.pauseLiquid = true;
     }
 }
 
@@ -780,7 +787,8 @@ void Application::applyInput(const FrameInput& input)
         if (m_activeScene == 6)
         {
             // 烧杯场景：左键拖拽倾斜/旋转烧杯（倒液），右键拖拽环绕相机，滚轮缩放
-            if (glm::dot(input.orbitDelta, input.orbitDelta) > 0.0f)
+            // 截图模式忽略交互：否则鼠标轻微移动会不停重置液体稳定计数，累积永远无法开始
+            if (m_options.screenshot.empty() && glm::dot(input.orbitDelta, input.orbitDelta) > 0.0f)
             {
                 m_settings.animate = false;
                 m_beakerTilt = std::clamp(m_beakerTilt + input.orbitDelta.y * 0.0045f, -0.98f, 0.98f);
@@ -947,7 +955,7 @@ bool Application::drawUI()
     }
     if (m_settings.sceneIndex == 6)
     {
-        ImGui::TextDisabled("GPU liquid: compute simulation -> same particle SSBO -> ray traced (zero-copy)");
+        ImGui::TextDisabled("GPU liquid: PBF compute -> heightfield texture -> ray traced (zero-copy)");
         ImGui::TextDisabled("LMB drag: tilt / pour beaker   RMB drag: orbit camera   Wheel: zoom");
         ImGui::Checkbox("Auto tilt (demo)", &m_settings.animate);
         float tiltDegrees = glm::degrees(m_beakerTilt);
@@ -966,7 +974,7 @@ bool Application::drawUI()
         ImGui::Checkbox("Pause liquid", &m_settings.pauseLiquid);
         ImGui::SameLine();
         ImGui::Text("| %u particles", m_liquid.activeCount());
-        ImGui::TextDisabled("Sim: CS hash-grid position constraints | Water: analytic ray-sphere union");
+        ImGui::TextDisabled("Sim: CS hash-grid PBF | Water: GPU heightfield + Fresnel reflection/refraction");
     }
 
     if (m_rayTracer.backendAvailable(RayTracer::Backend::RayTracingPipeline) &&
@@ -1297,7 +1305,8 @@ void Application::tick(Platform& platform, const FrameInput& input)
     vkWaitForFences(m_context.device, 1, &m_frameFence, VK_TRUE, UINT64_MAX);
 
     // 上一帧已完成，可安全写入实例缓冲并触发 TLAS refit
-    const float frameDt = m_frameMs * 0.001f;
+    // 截图模式用固定步长：否则仿真推进量随帧率变化，每次截图的水位/液面状态都不一样
+    const float frameDt = m_options.screenshot.empty() ? (m_frameMs * 0.001f) : (1.0f / 60.0f);
     updateAnimation(frameDt);
     updateBeaker(frameDt);
 

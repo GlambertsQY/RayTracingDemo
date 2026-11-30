@@ -12,8 +12,6 @@
 namespace
 {
 constexpr uint32_t kSimHashSize = 32768u;
-constexpr uint32_t kRenderHashSize = 65536u;
-constexpr uint32_t kRenderSlots = 27u;
 constexpr uint32_t kThreads = 64u;
 
 float hash01(uint32_t value)
@@ -69,12 +67,14 @@ void LiquidSim::init(Context& context, Resources& resources)
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    for (uint32_t i = 0; i < 6; ++i)
+    for (uint32_t i = 0; i < 4; ++i)
     {
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     }
+    bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;   // 高度场原子累积
+    bindings[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;   // 平滑后高度场
     bindings[6].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;  // PBF lambda
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layoutInfo.bindingCount = 8;
@@ -110,26 +110,45 @@ void LiquidSim::init(Context& context, Resources& resources)
     m_lambda = resources.createBuffer(static_cast<VkDeviceSize>(kCapacity) * sizeof(float),
                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                       VMA_MEMORY_USAGE_GPU_ONLY);
-    m_renderHeads = resources.createBuffer(kRenderHashSize * sizeof(uint32_t),
-                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                           VMA_MEMORY_USAGE_GPU_ONLY);
-    m_renderNext = resources.createBuffer(static_cast<VkDeviceSize>(kCapacity) * kRenderSlots * sizeof(uint32_t),
-                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                          VMA_MEMORY_USAGE_GPU_ONLY);
     m_staging = resources.createBuffer(particleBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY,
                                        true);
     m_constants = resources.createBuffer(sizeof(LiquidConstants),
                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                          VMA_MEMORY_USAGE_CPU_TO_GPU, true);
 
+    // 水面高度场：GPU 侧原子累积 + 平滑输出，光追直接采样，不经过 CPU
+    const VkExtent2D heightExtent{kHeightfieldResolution, kHeightfieldResolution};
+    m_heightBits = resources.createImage2D(VK_FORMAT_R32_UINT, heightExtent,
+                                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    m_heightfield = resources.createImage2D(VK_FORMAT_R32_SFLOAT, heightExtent,
+                                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    resources.immediate([&](VkCommandBuffer cmd) {
+        transitionImage(cmd, m_heightBits.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        transitionImage(cmd, m_heightfield.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    });
+
+    VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    samplerInfo.magFilter = VK_FILTER_LINEAR;
+    samplerInfo.minFilter = VK_FILTER_LINEAR;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.maxLod = 0.0f;
+    if (vkCreateSampler(context.device, &samplerInfo, nullptr, &m_heightSampler) != VK_SUCCESS)
+    {
+        RT_FATAL("Failed to create water heightfield sampler");
+    }
+
     // ------------------------------------------------------------ 描述符集合
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = 2;
+    poolInfo.poolSizeCount = 3;
     poolInfo.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(context.device, &poolInfo, nullptr, &m_pool) != VK_SUCCESS)
     {
@@ -145,13 +164,14 @@ void LiquidSim::init(Context& context, Resources& resources)
         RT_FATAL("Failed to allocate liquid descriptor set");
     }
 
-    VkDescriptorBufferInfo bufferInfos[7] = {
+    VkDescriptorBufferInfo bufferInfos[5] = {
         {m_particlesA.buffer, 0, VK_WHOLE_SIZE}, {m_particlesB.buffer, 0, VK_WHOLE_SIZE},
         {m_simHeads.buffer, 0, VK_WHOLE_SIZE},   {m_simNext.buffer, 0, VK_WHOLE_SIZE},
-        {m_renderHeads.buffer, 0, VK_WHOLE_SIZE}, {m_renderNext.buffer, 0, VK_WHOLE_SIZE},
         {m_lambda.buffer, 0, VK_WHOLE_SIZE},
     };
     VkDescriptorBufferInfo constantsInfo{m_constants.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorImageInfo heightBitsInfo{VK_NULL_HANDLE, m_heightBits.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo heightfieldInfo{VK_NULL_HANDLE, m_heightfield.view, VK_IMAGE_LAYOUT_GENERAL};
 
     VkWriteDescriptorSet writes[8]{};
     for (uint32_t i = 0; i < 8; ++i)
@@ -161,31 +181,35 @@ void LiquidSim::init(Context& context, Resources& resources)
         writes[i].dstBinding = i;
         writes[i].descriptorCount = 1;
     }
-    for (uint32_t i = 0; i < 6; ++i)
+    for (uint32_t i = 0; i < 4; ++i)
     {
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = &bufferInfos[i];
     }
+    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[4].pImageInfo = &heightBitsInfo;
+    writes[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[5].pImageInfo = &heightfieldInfo;
     writes[6].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     writes[6].pBufferInfo = &constantsInfo;
     writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[7].pBufferInfo = &bufferInfos[6];
+    writes[7].pBufferInfo = &bufferInfos[4];
     vkUpdateDescriptorSets(context.device, 8, writes, 0, nullptr);
 
     // ---------------------------------------------------------------- 管线
     m_predictPipeline = createPipeline("liquid_predict.comp.spv");
     m_densityPipeline = createPipeline("liquid_density.comp.spv");
     m_relaxPipeline = createPipeline("liquid_relax.comp.spv");
-    m_renderGridPipeline = createPipeline("liquid_render_grid.comp.spv");
+    m_heightfieldPipeline = createPipeline("liquid_heightfield.comp.spv");
+    m_surfacePipeline = createPipeline("liquid_surface.comp.spv");
 
-    m_bindings.particles = m_particlesA.buffer;
-    m_bindings.renderHeads = m_renderHeads.buffer;
-    m_bindings.renderNext = m_renderNext.buffer;
+    m_bindings.heightfieldView = m_heightfield.view;
+    m_bindings.heightfieldSampler = m_heightSampler;
     m_bindings.constants = m_constants.buffer;
 
     reset(glm::mat4(1.0f));
-    RT_LOG("LiquidSim: capacity %u particles, sim hash %u, render hash %u", kCapacity, kSimHashSize,
-           kRenderHashSize);
+    RT_LOG("LiquidSim: capacity %u particles, sim hash %u, heightfield %ux%u", kCapacity, kSimHashSize,
+           kHeightfieldResolution, kHeightfieldResolution);
 }
 
 VkPipeline LiquidSim::createPipeline(const char* shaderName)
@@ -232,8 +256,8 @@ void LiquidSim::reset(const glm::mat4& beakerTransform)
 
     m_initialParticles.assign(kCapacity, GpuParticle{glm::vec4(0.0f), glm::vec4(0.0f)});
 
-    const float innerLimit = kInnerRadius - kRenderRadius - 0.004f;
-    const float yMin = kBottomY + kRenderRadius;
+    const float innerLimit = kInnerRadius - kParticleRadius * 1.2f;
+    const float yMin = kBottomY + kParticleRadius * 1.05f;
     const float yMax = kBottomY + kFillHeight;
 
     uint32_t count = 0;
@@ -294,12 +318,16 @@ void LiquidSim::setFrame(const glm::mat4& beakerTransform, float dt)
     constants.simParams = glm::vec4(clampedDt * 0.5f, kSmoothingRadius, 0.995f, 0.15f);
     constants.gravity = glm::vec4(0.0f, -9.81f, 0.0f, 0.0f);
     constants.boundsMin = glm::vec4(-1.5f, -0.05f, -1.5f, 0.06f);
-    constants.boundsMax = glm::vec4(1.5f, 2.0f, 1.5f, static_cast<float>(kRenderHashSize - 1u));
-    constants.counts = glm::uvec4(kCapacity, kSimHashSize - 1u, kRenderHashSize - 1u,
-                                  m_active ? m_activeCount : 0u);
-    constants.waterColor = glm::vec4(0.22f, 0.56f, 0.70f, m_restDensity);
-    constants.waterParams = glm::vec4(1.33f, 14.0f, 0.85f, kRenderRadius);
+    constants.boundsMax = glm::vec4(1.5f, 2.0f, 1.5f, 0.0f);
+    constants.counts = glm::uvec4(kCapacity, kSimHashSize - 1u, 0u, m_active ? m_activeCount : 0u);
+    // 清水：轻微青蓝吸收，透射时保持清晰但能读出水的体积；
+    // waterParams.z 是吸收强度，着色器按 (1 - waterColor) 得到 RGB 吸收系数
+    constants.waterColor = glm::vec4(0.30f, 0.68f, 0.86f, m_restDensity);
+    constants.waterParams = glm::vec4(1.33f, 3.0f, 0.65f, 0.0f);
     constants.runtime = glm::uvec4(0u, 0u, 0u, 0u);
+    constants.surfaceMin = glm::vec4(-kSurfaceExtent, 0.0f, -kSurfaceExtent, kHeightThreshold);
+    constants.surfaceMax = glm::vec4(kSurfaceExtent, kMaxHeight, kSurfaceExtent,
+                                     1.0f / static_cast<float>(kHeightfieldResolution));
 
     std::memcpy(m_constants.mapped, &constants, sizeof(LiquidConstants));
 }
@@ -351,7 +379,8 @@ void LiquidSim::record(VkCommandBuffer cmd)
 
         // PBF：密度/λ 与压力投影迭代；A/B 交替，3 次迭代后回到 A
         uint32_t current = 1u;   // B
-        for (int iteration = 0; iteration < 5; ++iteration)
+        // 迭代次数必须为奇数：奇数轮后结果回到 A，下一子步的预测从 A 读取
+        for (int iteration = 0; iteration < 7; ++iteration)
         {
             // 上一次 dispatch 对常量 UBO 的读取完成后，才允许 vkCmdUpdateBuffer 改写 runtime.x
             barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -374,17 +403,27 @@ void LiquidSim::record(VkCommandBuffer cmd)
         }
     }
 
-    // 光追渲染网格：每个粒子插入到其渲染半径覆盖的所有哈希单元，每条链使用独立 next 槽
+    // 水面高度场：清零位图 -> 每列原子最大值 -> 平滑输出为可采样纹理
     barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_ACCESS_TRANSFER_WRITE_BIT);
-    vkCmdFillBuffer(cmd, m_renderHeads.buffer, 0, VK_WHOLE_SIZE, 0xFFFFFFFFu);
+    {
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkClearColorValue clear{};
+        clear.uint32[0] = 0u;
+        vkCmdClearColorImage(cmd, m_heightBits.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+    }
     barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_renderGridPipeline);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_heightfieldPipeline);
     vkCmdDispatch(cmd, groups, 1, 1);
+    barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-    // 交给路径追踪（RT pipeline 或 ray query compute）直接读取
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_surfacePipeline);
+    vkCmdDispatch(cmd, 1, 1, 1);
+
+    // 交给路径追踪（RT pipeline 或 ray query compute）采样水面高度场
     barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT);
@@ -400,7 +439,8 @@ void LiquidSim::shutdown()
     VkDevice device = m_context->device;
     vkDeviceWaitIdle(device);
 
-    for (VkPipeline* pipeline : {&m_predictPipeline, &m_densityPipeline, &m_relaxPipeline, &m_renderGridPipeline})
+    for (VkPipeline* pipeline :
+         {&m_predictPipeline, &m_densityPipeline, &m_relaxPipeline, &m_heightfieldPipeline, &m_surfacePipeline})
     {
         if (*pipeline != VK_NULL_HANDLE)
         {
@@ -430,10 +470,15 @@ void LiquidSim::shutdown()
     m_resources->destroyBuffer(m_simHeads);
     m_resources->destroyBuffer(m_simNext);
     m_resources->destroyBuffer(m_lambda);
-    m_resources->destroyBuffer(m_renderHeads);
-    m_resources->destroyBuffer(m_renderNext);
     m_resources->destroyBuffer(m_staging);
     m_resources->destroyBuffer(m_constants);
+    m_resources->destroyImage(m_heightBits);
+    m_resources->destroyImage(m_heightfield);
+    if (m_heightSampler != VK_NULL_HANDLE)
+    {
+        vkDestroySampler(device, m_heightSampler, nullptr);
+        m_heightSampler = VK_NULL_HANDLE;
+    }
 
     m_initialParticles.clear();
     m_context = nullptr;
